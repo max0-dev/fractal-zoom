@@ -1,24 +1,35 @@
 #version 460
-// Step 4: perturbation theory with rebasing.
+// Perturbation with *rescaled* deltas: unlimited zoom depth with 32-bit floats.
 //
 // The CPU computed one reference orbit Z_n in arbitrary precision. Each pixel only tracks its
 // difference delta_n = z_n - Z_n, which obeys (for z -> z^2 + c):
 //
 //     delta_{n+1} = 2 Z_n delta_n + delta_n^2 + dc,      dc = c_pixel - c_ref
 //
-// delta and dc are tiny but a float stores tiny numbers with full relative precision, so this
-// works at depths where c itself could never be represented in a float.
+// A float has plenty of *precision* for delta but not enough *range*: below ~1e-38 it flushes to
+// zero. So delta is stored as  delta = w * 2^se  with |w| ~ 1 and an integer exponent se.
+// Dividing the recurrence by 2^se gives:
+//
+//     w' = 2 Z w + S w^2 + dc / 2^se,      S = 2^se   (S underflowing to 0 is harmless:
+//                                                       then delta^2 really is negligible)
+//
+// Whenever |w| drifts away from 1 its exponent is moved into se ("rescaling").
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(r32f, binding = 0) uniform writeonly image2D uIter;
 layout(std430, binding = 0) readonly buffer RefOrbit { vec2 Z[]; };
 
-uniform int   uRefLen;     // number of valid Z entries
-uniform vec2  uRefOffset;  // (view centre - reference point) in pixels
-uniform float uPixelSize;  // complex units per pixel
+uniform int   uRefLen;      // number of valid Z entries
+uniform vec2  uRefOffset;   // (view centre - reference point) in pixels
+uniform float uPixelSizeM;  // pixel size = uPixelSizeM * 2^uPixelSizeE
+uniform int   uPixelSizeE;
 uniform int   uMaxIter;
 uniform float uBailout;
 
 vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+// v * 2^e without undefined behaviour when the result is out of float range.
+float scale2(float v, int e) { return e < -149 ? 0.0 : ldexp(v, clamp(e, -149, 127)); }
+vec2  scale2(vec2 v, int e)  { return e < -149 ? vec2(0.0) : ldexp(v, ivec2(clamp(e, -149, 127))); }
 
 void main()
 {
@@ -26,26 +37,52 @@ void main()
     ivec2 size = imageSize(uIter);
     if (any(greaterThanEqual(pix, size))) return;
 
-    vec2 dc = (vec2(pix) + 0.5 - 0.5 * vec2(size) + uRefOffset) * uPixelSize;
-    vec2 dz = vec2(0.0); // z_0 = Z_0 = 0 for every pixel => delta_0 = 0
-    int m = 0;           // index into the reference orbit
-    int n = 0;           // the pixel's own iteration count
+    // dc = dcM * 2^dcE   (dcM is a few thousand at most: an offset in pixels times a mantissa)
+    vec2 dcM = (vec2(pix) + 0.5 - 0.5 * vec2(size) + uRefOffset) * uPixelSizeM;
+    int dcE = uPixelSizeE;
+
+    vec2 w = vec2(0.0);       // delta_0 = 0: every pixel starts at z_0 = Z_0 = 0
+    int se = dcE;             // delta = w * 2^se
+    float S = scale2(1.0, se);
+    vec2 dcS = dcM;           // dc / 2^se
+
+    int m = 0;                // index into the reference orbit
+    int n = 0;                // the pixel's own iteration count
     float zz = 0.0;
     float R2 = uBailout * uBailout;
 
     while (n < uMaxIter) {
-        dz = 2.0 * cmul(Z[m], dz) + cmul(dz, dz) + dc;
+        w = 2.0 * cmul(Z[m], w) + S * cmul(w, w) + dcS;
         ++m;
         ++n;
-        vec2 z = Z[m] + dz; // the pixel's actual (low precision) value, good enough for tests
+
+        vec2 dz = w * S;      // delta as a plain float (0 if it is below float range)
+        vec2 z = Z[m] + dz;   // the pixel's actual value, accurate enough for these tests
         zz = dot(z, z);
         if (zz > R2) break;
-        // Rebasing: if the pixel is closer to the *start* of the reference orbit than to Z_m
-        // (or the reference ran out because it escaped), restart the reference at m = 0.
-        // This keeps |delta| small and eliminates perturbation "glitches".
+
+        bool rescale;
         if (zz < dot(dz, dz) || m == uRefLen - 1) {
-            dz = z - Z[0];
+            // Rebase: the pixel is closer to the start of the reference orbit (or the reference
+            // escaped). delta is now O(1), so its exponent resets to 0.
+            w = z - Z[0];
+            se = 0;
             m = 0;
+            rescale = true;
+        } else {
+            float mag = max(abs(w.x), abs(w.y));
+            rescale = mag > 1e4 || mag < 1e-4;
+        }
+        if (rescale) {
+            float mag = max(abs(w.x), abs(w.y));
+            if (mag > 0.0) {
+                int e;
+                frexp(mag, e);
+                w = ldexp(w, ivec2(-e));
+                se += e;
+            }
+            S = scale2(1.0, se);
+            dcS = scale2(dcM, dcE - se);
         }
     }
 

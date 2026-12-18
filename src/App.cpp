@@ -10,6 +10,7 @@
 #include <imgui_impl_opengl3.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -245,7 +246,8 @@ void App::run()
             ComputeParams cp;
             cp.refOffsetX = float((diff(m_view.center.re, m_ref->point.re) / m_view.pixelSize).toDouble());
             cp.refOffsetY = float((diff(m_view.center.im, m_ref->point.im) / m_view.pixelSize).toDouble());
-            cp.pixelSize = float(m_view.pixelSize.toDouble()); // underflows below ~1e-38 (fixed next)
+            cp.pixelSizeM = float(m_view.pixelSize.m);
+            cp.pixelSizeE = int(std::clamp<int64_t>(m_view.pixelSize.e, INT32_MIN / 2, INT32_MAX / 2));
             cp.maxIter = m_params.maxIter;
             cp.bailout = float(m_params.bailout);
             m_renderer.compute(cp);

@@ -54,7 +54,8 @@ void Renderer::compute(const ComputeParams& p)
     glUseProgram(g);
     glProgramUniform1i(g, glGetUniformLocation(g, "uRefLen"), m_refLen);
     glProgramUniform2f(g, glGetUniformLocation(g, "uRefOffset"), p.refOffsetX, p.refOffsetY);
-    glProgramUniform1f(g, glGetUniformLocation(g, "uPixelSize"), p.pixelSize);
+    glProgramUniform1f(g, glGetUniformLocation(g, "uPixelSizeM"), p.pixelSizeM);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uPixelSizeE"), p.pixelSizeE);
     glProgramUniform1i(g, glGetUniformLocation(g, "uMaxIter"), p.maxIter);
     glProgramUniform1f(g, glGetUniformLocation(g, "uBailout"), p.bailout);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_orbitBuf);

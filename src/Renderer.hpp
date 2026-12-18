@@ -20,7 +20,8 @@ struct ColorParams {
 // reference orbit, so they fit in floats regardless of zoom depth.
 struct ComputeParams {
     float refOffsetX = 0, refOffsetY = 0; // (view centre - reference point) / pixel size
-    float pixelSize = 0;
+    float pixelSizeM = 0; // pixel size = pixelSizeM * 2^pixelSizeE (unbounded range)
+    int pixelSizeE = 0;
     int maxIter = 1000;
     float bailout = 256.0f;
 };
