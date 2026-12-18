@@ -12,6 +12,7 @@ find_package(imgui CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(mpfr REQUIRED IMPORTED_TARGET mpfr)
 find_package(Threads REQUIRED)
+find_package(Stb REQUIRED)
 
 # --- Shaders: embedded into the binary as string constants ---------------
 set(SHADER_FILES
@@ -33,9 +34,10 @@ add_executable(fractal_zoom
     src/App.cpp
     src/GlUtil.cpp
     src/Renderer.cpp
+    src/Screenshot.cpp
     ${EMBEDDED_SHADERS_HEADER}
 )
-target_include_directories(fractal_zoom PRIVATE src ${CMAKE_BINARY_DIR}/generated)
+target_include_directories(fractal_zoom PRIVATE src ${CMAKE_BINARY_DIR}/generated ${Stb_INCLUDE_DIR})
 
 target_link_libraries(fractal_zoom PRIVATE
     glfw glad::glad imgui::imgui PkgConfig::mpfr Threads::Threads)

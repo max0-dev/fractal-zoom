@@ -1,6 +1,7 @@
 #include "App.hpp"
 
 #include "GlUtil.hpp"
+#include "Screenshot.hpp"
 
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
@@ -12,7 +13,7 @@
 #include <cstdio>
 #include <stdexcept>
 
-App::App()
+App::App(const AppOptions& opts) : m_opts(opts)
 {
     glfwSetErrorCallback([](int code, const char* msg) { std::fprintf(stderr, "GLFW %d: %s\n", code, msg); });
     if (!glfwInit()) throw std::runtime_error("glfwInit failed");
@@ -21,7 +22,7 @@ App::App()
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, GLFW_TRUE);
-    m_window = glfwCreateWindow(1280, 800, "Fractal Zoom", nullptr, nullptr);
+    m_window = glfwCreateWindow(m_opts.width, m_opts.height, "Fractal Zoom", nullptr, nullptr);
     if (!m_window) throw std::runtime_error("could not create an OpenGL 4.6 window");
     glfwMakeContextCurrent(m_window);
     glfwSwapInterval(1);
@@ -137,6 +138,16 @@ void App::run()
 
         glViewport(0, 0, m_fbW, m_fbH);
         m_renderer.display(m_color);
+
+        // Screenshot of the fractal only (taken before the UI is drawn on top).
+        bool key = glfwGetKey(m_window, GLFW_KEY_F12) == GLFW_PRESS;
+        if (key && !m_screenshotKeyWasDown) saveScreenshot("fractal.png", m_fbW, m_fbH);
+        m_screenshotKeyWasDown = key;
+        if (!m_opts.screenshotPath.empty() && imageComplete()) {
+            saveScreenshot(m_opts.screenshotPath, m_fbW, m_fbH);
+            glfwSetWindowShouldClose(m_window, GLFW_TRUE);
+        }
+
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(m_window);
