@@ -13,9 +13,29 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(mpfr REQUIRED IMPORTED_TARGET mpfr)
 find_package(Threads REQUIRED)
 
+# --- Shaders: embedded into the binary as string constants ---------------
+set(SHADER_FILES
+    ${CMAKE_SOURCE_DIR}/shaders/fullscreen.vert
+    ${CMAKE_SOURCE_DIR}/shaders/colorize.frag
+    ${CMAKE_SOURCE_DIR}/shaders/iterate.comp
+)
+set(EMBEDDED_SHADERS_HEADER ${CMAKE_BINARY_DIR}/generated/EmbeddedShaders.hpp)
+add_custom_command(
+    OUTPUT ${EMBEDDED_SHADERS_HEADER}
+    COMMAND ${CMAKE_COMMAND} "-DOUT=${EMBEDDED_SHADERS_HEADER}" "-DFILES=${SHADER_FILES}"
+            -P ${CMAKE_SOURCE_DIR}/cmake/EmbedShaders.cmake
+    DEPENDS ${SHADER_FILES} ${CMAKE_SOURCE_DIR}/cmake/EmbedShaders.cmake
+    COMMENT "Embedding GLSL shaders"
+    VERBATIM)
+
 add_executable(fractal_zoom
     src/main.cpp
+    src/App.cpp
+    src/GlUtil.cpp
+    src/Renderer.cpp
+    ${EMBEDDED_SHADERS_HEADER}
 )
+target_include_directories(fractal_zoom PRIVATE src ${CMAKE_BINARY_DIR}/generated)
 
 target_link_libraries(fractal_zoom PRIVATE
     glfw glad::glad imgui::imgui PkgConfig::mpfr Threads::Threads)

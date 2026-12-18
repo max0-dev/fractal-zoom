@@ -1,0 +1,36 @@
+#version 460
+// Step 2: the textbook escape-time algorithm, one GPU thread per pixel, in 32-bit floats.
+// Writes a *smooth iteration count* per pixel (or -1 for "never escaped") into an R32F image.
+// Colouring happens in a separate pass, so palette tweaks never force a recompute.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r32f, binding = 0) uniform writeonly image2D uIter;
+
+uniform vec2  uCenter;     // complex coordinate of the image centre
+uniform float uPixelSize;  // complex units per pixel
+uniform int   uMaxIter;
+uniform float uBailout;    // escape radius R (large R => smoother colouring)
+
+void main()
+{
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uIter);
+    if (any(greaterThanEqual(pix, size))) return;
+
+    vec2 c = uCenter + (vec2(pix) + 0.5 - 0.5 * vec2(size)) * uPixelSize;
+    vec2 z = vec2(0.0);
+    float zz = 0.0;
+    float R2 = uBailout * uBailout;
+    int n = 0;
+    for (; n < uMaxIter; ++n) {
+        z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c; // z = z^2 + c
+        zz = dot(z, z);
+        if (zz > R2) break;
+    }
+
+    float v = -1.0;
+    if (n < uMaxIter) {
+        // Continuous ("smooth") iteration count: n + 1 - log2(log|z| / log R)
+        v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout));
+    }
+    imageStore(uIter, pix, vec4(v));
+}
