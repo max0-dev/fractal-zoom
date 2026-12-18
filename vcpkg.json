@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "fractal-zoom",
+  "version-string": "0.1.0",
+  "description": "Deep-zoom Mandelbrot/Julia explorer using perturbation theory on the GPU",
+  "builtin-baseline": "97085b00efdb109e522b6a19ee6261358b3a7b31",
+  "dependencies": [
+    "glfw3",
+    { "name": "glad", "features": ["gl-api-46"] },
+    { "name": "imgui", "features": ["glfw-binding", "opengl3-binding"] },
+    "mpfr"
+  ]
+}
