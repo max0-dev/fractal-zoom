@@ -1,7 +1,12 @@
 #pragma once
+#include "BlaTable.hpp"
+
 #include <glad/glad.h>
 
 #include <complex>
+#include <map>
+#include <string>
+#include <utility>
 #include <vector>
 
 // Parameters for the colouring pass (cheap; changing them never triggers a recompute).
@@ -26,6 +31,7 @@ struct ComputeParams {
     float bailout = 256.0f;
     int power = 2;
     bool julia = false;
+    bool useBla = false; // only if the uploaded table is valid for this image
 };
 
 // Maps a screen pixel to texel coordinates of an image layer:  texel = a * fragCoord + b.
@@ -39,6 +45,7 @@ public:
     void init();
     void shutdown();
     void uploadOrbit(const std::vector<std::complex<double>>& orbit);
+    void uploadBla(const BlaTable& table);
 
     // Progressive rendering. A job computes a width x height image in tiles; runJob() dispatches
     // tiles until the time budget is used up and returns true when the job just finished (the
@@ -61,10 +68,14 @@ private:
         int x, y;
     };
     static void ensureLayer(Layer& l, int w, int h);
+    GLuint iterProgram(int power, bool bla); // compiled on first use, then cached
 
-    GLuint m_iterProg = 0, m_displayProg = 0;
+    std::map<std::pair<int, bool>, GLuint> m_iterProgs; // specialised variants of iterate.comp
+    GLuint m_displayProg = 0;
     GLuint m_orbitBuf = 0;
     int m_refLen = 0;
+    GLuint m_blaBuf = 0, m_blaRadiusBuf = 0;
+    std::vector<int32_t> m_blaOffset, m_blaCount;
     GLuint m_vao = 0;
 
     Layer m_front, m_work;

@@ -75,6 +75,7 @@ App::App(const AppOptions& opts) : m_opts(opts)
     if (!m_view.center.re.set(m_opts.centerRe) || !m_view.center.im.set(m_opts.centerIm))
         throw std::runtime_error("could not parse --center");
     m_params.maxIter = m_opts.maxIter;
+    m_useBla = !m_opts.noBla;
     if (m_opts.autoZoom > 0.0) { m_autoZoom = true; m_autoZoomRate = float(m_opts.autoZoom); }
     m_params.power = std::clamp(m_opts.power, 2, 8);
     if (m_opts.julia) {
@@ -209,8 +210,66 @@ bool App::refUsable() const
 
 bool App::imageComplete() const
 {
-    return refUsable() && !m_refPending && !m_dirty && !m_renderer.jobActive() && m_frontImgValid &&
-           m_frontImg.scale == 1.0f;
+    return refUsable() && !m_refPending && !m_blaPending && !m_dirty && !m_renderer.jobActive() &&
+           m_frontImgValid && m_frontImg.scale == 1.0f;
+}
+
+FloatExp App::currentDcMax() const
+{
+    if (!m_ref) return {};
+    // Distance from the reference to the farthest screen corner, in pixels, times pixel size.
+    double ox = (diff(m_view.center.re, m_ref->point.re) / m_view.pixelSize).toDouble();
+    double oy = (diff(m_view.center.im, m_ref->point.im) / m_view.pixelSize).toDouble();
+    double r = std::hypot(ox, oy) + 0.5 * std::hypot(double(m_fbW), double(m_fbH)) + 2.0;
+    return FloatExp(r) * m_view.pixelSize;
+}
+
+bool App::blaUsable() const
+{
+    // A table built for a larger |dc| bound is still valid (just more conservative).
+    return m_useBla && m_ref && m_blaSerial == m_refSerial &&
+           (m_params.julia || !(m_bla.dcMax < currentDcMax()));
+}
+
+void App::updateBla()
+{
+    {
+        std::lock_guard lock(m_refMutex);
+        if (m_finishedBla) {
+            m_blaPending = false;
+            if (m_finishedBlaSerial == m_refSerial) {
+                m_renderer.uploadBla(*m_finishedBla);
+                m_bla = std::move(*m_finishedBla);
+                m_bla.entries = {}; // free the CPU copies; the GPU has them
+                m_bla.logR = {};
+                m_blaSerial = m_finishedBlaSerial;
+                m_dirty = true;
+            }
+            m_finishedBla.reset();
+        }
+    }
+    if (!m_useBla || !refUsable() || m_blaPending) return;
+
+    // Rebuild when the table belongs to an older orbit, is too small for the view (zoomed out),
+    // or is much more conservative than necessary (zoomed in by 2^10 since it was built).
+    const FloatExp dcMax = currentDcMax();
+    bool need = m_blaSerial != m_refSerial;
+    if (!need && !m_params.julia)
+        need = m_bla.dcMax < dcMax || dcMax * FloatExp(1024.0) < m_bla.dcMax;
+    if (!need) return;
+
+    m_blaPending = true;
+    std::shared_ptr<const ReferenceOrbit> ref = m_ref;
+    const uint64_t serial = m_refSerial;
+    const FloatExp bound = dcMax * FloatExp(2.0); // headroom so small pans don't force a rebuild
+    const double eps = m_blaLog2Eps;
+    m_blaWorker.submit([this, ref, serial, bound, eps](const std::atomic<bool>&) {
+        auto table = std::make_unique<BlaTable>();
+        buildBlaTable(ref->z, ref->power, ref->julia, bound, eps, *table);
+        std::lock_guard lock(m_refMutex);
+        m_finishedBla = std::move(table);
+        m_finishedBlaSerial = serial;
+    });
 }
 
 void App::markViewChanged()
@@ -253,6 +312,7 @@ void App::startJob(float scale)
     cp.bailout = float(m_params.bailout);
     cp.power = m_params.power;
     cp.julia = m_params.julia;
+    cp.useBla = blaUsable();
     m_renderer.beginJob(m_jobImg.w, m_jobImg.h, cp);
     m_dirty = false;
 }
@@ -286,6 +346,7 @@ void App::updateReference()
             if (m_finishedRef->paramsVersion == m_pendingVersion) m_refPending = false;
             if (m_finishedRef->paramsVersion == m_paramsVersion) {
                 m_ref = std::move(m_finishedRef);
+                ++m_refSerial;
                 std::printf("reference: %zu iterations%s, %ld bits\n", m_ref->z.size(),
                             m_ref->escaped ? " (escaped)" : "", long(m_ref->precision));
                 m_renderer.uploadOrbit(m_ref->z);
@@ -376,6 +437,9 @@ void App::drawUi()
     ImGui::SliderFloat("##rate", &m_autoZoomRate, -4.0f, 8.0f, "%.1f x2/s");
 
     ImGui::SeparatorText("Performance");
+    if (ImGui::Checkbox("Bilinear approximation (BLA)", &m_useBla)) m_dirty = true;
+    if (ImGui::SliderFloat("BLA log2(epsilon)", &m_blaLog2Eps, -40.0f, -10.0f, "%.0f")) m_blaSerial = 0; // rebuild
+    ImGui::TextDisabled(blaUsable() ? "BLA table: active" : (m_blaPending ? "BLA table: building" : "BLA table: off"));
     ImGui::Checkbox("Adaptive preview resolution", &m_adaptiveScale);
     ImGui::SliderFloat("Preview resolution", &m_interactiveScale, 0.1f, 1.0f, "%.2f");
     ImGui::SliderFloat("GPU budget / frame (ms)", &m_budgetMs, 4.0f, 50.0f, "%.0f");
@@ -424,6 +488,7 @@ void App::run()
         handleInput();
         drawUi();
         updateReference();
+        updateBla();
 
         static int lastW = 0, lastH = 0;
         if (m_fbW != lastW || m_fbH != lastH) { markViewChanged(); lastW = m_fbW; lastH = m_fbH; }
@@ -439,6 +504,7 @@ void App::run()
         if (key && !m_screenshotKeyWasDown) saveScreenshot("fractal.png", m_fbW, m_fbH);
         m_screenshotKeyWasDown = key;
         if (!m_opts.screenshotPath.empty() && imageComplete()) {
+            std::printf("image %dx%d computed in %.0f ms (GPU)\n", m_frontImg.w, m_frontImg.h, m_renderer.lastJobMs());
             saveScreenshot(m_opts.screenshotPath, m_fbW, m_fbH);
             glfwSetWindowShouldClose(m_window, GLFW_TRUE);
         }

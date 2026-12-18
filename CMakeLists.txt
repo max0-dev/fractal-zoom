@@ -35,6 +35,7 @@ add_executable(fractal_zoom
     src/GlUtil.cpp
     src/Renderer.cpp
     src/ReferenceOrbit.cpp
+    src/BlaTable.cpp
     src/Screenshot.cpp
     ${EMBEDDED_SHADERS_HEADER}
 )

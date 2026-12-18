@@ -1,5 +1,6 @@
 #pragma once
 #include "BigFloat.hpp"
+#include "BlaTable.hpp"
 #include "ReferenceOrbit.hpp"
 #include "Renderer.hpp"
 #include "Worker.hpp"
@@ -22,6 +23,7 @@ struct AppOptions {
     std::string juliaRe, juliaIm;
     double autoZoom = 0.0; // > 0: start auto-zooming at this many doublings per second
     int frames = 0;        // > 0: quit after this many frames and print timing statistics
+    bool noBla = false;
 };
 
 // The camera: an arbitrary-precision centre plus a pixel size with unbounded exponent.
@@ -94,14 +96,28 @@ private:
     // Reference orbit management. The worker writes m_finishedRef, the main thread picks it up.
     std::mutex m_refMutex;
     std::unique_ptr<ReferenceOrbit> m_finishedRef;
-    std::unique_ptr<ReferenceOrbit> m_ref; // the orbit currently on the GPU
+    std::shared_ptr<const ReferenceOrbit> m_ref; // the orbit currently on the GPU (shared with BLA jobs)
+    uint64_t m_refSerial = 0;                    // incremented whenever m_ref changes
     std::atomic<int> m_refProgress{0};
     bool m_refPending = false;
     uint64_t m_pendingVersion = 0;
     mpfr_prec_t m_pendingPrecision = 0;
     bool refUsable() const;
 
+    // BLA table management (built on its own worker so it never cancels a reference orbit).
+    void updateBla();
+    FloatExp currentDcMax() const; // largest |c_pixel - c_ref| on screen
+    bool blaUsable() const;
+    std::unique_ptr<BlaTable> m_finishedBla;
+    uint64_t m_finishedBlaSerial = 0;
+    BlaTable m_bla;                 // the table currently on the GPU (entries are dropped after upload)
+    uint64_t m_blaSerial = 0;       // m_refSerial the table belongs to (0 = none)
+    bool m_blaPending = false;
+    bool m_useBla = true;
+    float m_blaLog2Eps = -24.0f;
+
     // Declared last on purpose: members are destroyed in reverse order, so the worker thread is
     // joined *before* the mutex and result slot it writes to are destroyed.
     Worker m_worker;
+    Worker m_blaWorker;
 };

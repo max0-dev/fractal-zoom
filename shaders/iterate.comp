@@ -1,4 +1,14 @@
 #version 460
+// NOTE: the C++ side inserts  #define POWER <p>  and  #define USE_BLA <0|1>  right after the
+// #version line and compiles one program per combination ("shader specialization"). With these
+// as compile-time constants the compiler drops unused code paths entirely, which keeps register
+// pressure low; a runtime-uniform version of the same shader ran about 2x slower.
+#ifndef POWER
+#define POWER 2
+#endif
+#ifndef USE_BLA
+#define USE_BLA 1
+#endif
 // Perturbation with *rescaled* deltas: unlimited zoom depth with 32-bit floats.
 //
 // Formula: z -> z^p + c. Mandelbrot plane: pixel = c (z_0 = seed). Julia plane: pixel = z_0.
@@ -19,9 +29,26 @@
 //                                                       then delta^2 really is negligible)
 //
 // Whenever |w| drifts away from 1 its exponent is moved into se ("rescaling").
+//
+// Bilinear approximation (BLA): while |delta| is tiny compared with Z the step is linear,
+// delta' = A delta + B dc, and 2^k linear steps compose into one (see src/BlaTable.hpp).
+// Before each normal step we try to skip as many iterations as the table allows.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(r32f, binding = 0) uniform writeonly image2D uIter;
 layout(std430, binding = 0) readonly buffer RefOrbit { vec2 Z[]; };
+
+// Struct-of-arrays: the radius check (which usually fails) only touches the compact blaLogR
+// array; the coefficients are fetched only when a skip is actually taken.
+struct Bla {
+    vec2 A, B;      // mantissas
+    int Ae, Be;     // exponents:  A = A * 2^Ae,  B = B * 2^Be
+    vec2 pad;
+};
+layout(std430, binding = 1) readonly buffer BlaCoefs { Bla bla[]; };
+layout(std430, binding = 2) readonly buffer BlaRadii { float blaLogR[]; }; // log2 of the radius
+uniform int  uBlaLevels;        // levels 1 .. uBlaLevels-1 are present
+uniform int  uBlaOffset[32];    // first entry of level k
+uniform int  uBlaCount[32];     // number of entries in level k
 
 uniform int   uRefLen;      // number of valid Z entries
 uniform vec2  uRefOffset;   // (view centre - reference point) in pixels
@@ -29,7 +56,6 @@ uniform float uPixelSizeM;  // pixel size = uPixelSizeM * 2^uPixelSizeE
 uniform int   uPixelSizeE;
 uniform int   uMaxIter;
 uniform float uBailout;
-uniform int   uPower;       // p >= 2
 uniform bool  uJulia;
 uniform ivec2 uTileOrigin;  // images are computed tile by tile (progressive rendering)
 
@@ -43,17 +69,20 @@ vec2  scale2(vec2 v, int e)  { return e < -149 ? vec2(0.0) : ldexp(v, ivec2(clam
 // Evaluated with Horner's scheme in u = delta:  w * sum_k C(p,k) Z^(p-k) u^(k-1).
 vec2 perturb(vec2 Zm, vec2 w, float S)
 {
-    if (uPower == 2) return 2.0 * cmul(Zm, w) + S * cmul(w, w); // fast path (uniform branch)
+#if POWER == 2
+    return 2.0 * cmul(Zm, w) + S * cmul(w, w);
+#else
     vec2 u = w * S;
     vec2 acc = vec2(1.0, 0.0); // k = p term: C(p,p) Z^0
     vec2 Zp = vec2(1.0, 0.0);
     float coef = 1.0;
-    for (int k = uPower - 1; k >= 1; --k) {
+    for (int k = POWER - 1; k >= 1; --k) {                // unrolled by the compiler
         Zp = cmul(Zp, Zm);                                // Z^(p-k)
-        coef = coef * float(k + 1) / float(uPower - k);   // C(p,k) from C(p,k+1)
+        coef = coef * float(k + 1) / float(POWER - k);    // C(p,k) from C(p,k+1)
         acc = cmul(acc, u) + coef * Zp;
     }
     return cmul(w, acc);
+#endif
 }
 
 void main()
@@ -79,10 +108,64 @@ void main()
     float zz = 0.0;
     float R2 = uBailout * uBailout;
 
+    int kHint = uBlaLevels - 1; // highest BLA level worth trying (see below)
     while (n < uMaxIter) {
-        w = perturb(Z[m], w, S) + dcS;
-        ++m;
-        ++n;
+        bool skipped = false;
+#if USE_BLA
+        {
+            // Largest level whose entry starts exactly at m (entry j of level k covers
+            // [j 2^k, (j+1) 2^k)). m == 0 is aligned with every level.
+            int kmax = min(m == 0 ? uBlaLevels - 1 : findLSB(m), kHint);
+            if (kmax >= 1) {
+                // log2|delta|, clamped so that delta == 0 never passes a zero radius (-1e30).
+                float logd = float(se) + 0.5 * log2(max(dot(w, w), 1e-30));
+                for (int k = kmax; k >= 1; --k) {
+                    int j = m >> k;
+                    if (j >= uBlaCount[k]) continue;
+                    int len = 1 << k;
+                    if (logd < blaLogR[uBlaOffset[k] + j] && n + len <= uMaxIter) {
+                        Bla b = bla[uBlaOffset[k] + j];
+                        // delta' = A delta + B dc, both terms as mantissa * 2^exponent,
+                        // summed on the larger exponent (dc is 0 on the Julia plane).
+                        vec2 aw = cmul(b.A, w);
+                        int eA = se + b.Ae;
+                        vec2 bd = cmul(b.B, dcM);
+                        int eB = b.Be + dcE;
+                        bool hasB = bd != vec2(0.0);
+                        se = hasB ? max(eA, eB) : eA;
+                        w = scale2(aw, eA - se) + (hasB ? scale2(bd, eB - se) : vec2(0.0));
+                        m += len;
+                        n += len;
+                        skipped = true;
+                        // |delta| mostly grows, so a skip longer than 2^(k+1) is unlikely to be
+                        // valid next time: don't waste memory loads trying.
+                        kHint = min(k + 1, uBlaLevels - 1);
+                        break;
+                    }
+                }
+                // Nothing fit: only cheap single-level checks from now on (a successful skip
+                // raises the hint again). Not 0: the very first lookup at m = 0 always fails
+                // on the Mandelbrot plane (Z_0 = 0 => radius 0), and 0 would disable BLA.
+                if (!skipped) kHint = 1;
+            }
+        }
+#endif
+        if (!skipped) {
+            w = perturb(Z[m], w, S) + dcS;
+            ++m;
+            ++n;
+        } else {
+            // A skip changes se arbitrarily: renormalise w and refresh the derived values.
+            float mag = max(abs(w.x), abs(w.y));
+            if (mag > 0.0) {
+                int e;
+                frexp(mag, e);
+                w = ldexp(w, ivec2(-e));
+                se += e;
+            }
+            S = scale2(1.0, se);
+            dcS = scale2(dcM, dcE - se);
+        }
 
         vec2 dz = w * S;      // delta as a plain float (0 if it is below float range)
         vec2 z = Z[m] + dz;   // the pixel's actual value, accurate enough for these tests
@@ -96,6 +179,7 @@ void main()
             w = z - Z[0];
             se = 0;
             m = 0;
+            kHint = uBlaLevels - 1; // delta is reset: big skips may be valid again
             rescale = true;
         } else {
             float mag = max(abs(w.x), abs(w.y));
@@ -115,6 +199,6 @@ void main()
     }
 
     float v = -1.0;
-    if (n < uMaxIter) v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout)) / log2(float(uPower));
+    if (n < uMaxIter) v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout)) / log2(float(POWER));
     imageStore(uIter, pix, vec4(v));
 }

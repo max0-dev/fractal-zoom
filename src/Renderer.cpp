@@ -13,21 +13,41 @@ constexpr float kNotComputed = -2.0f; // sentinel written into the work image be
 
 void Renderer::init()
 {
-    m_iterProg = gl::makeProgram({{GL_COMPUTE_SHADER, kShader_iterate_comp}});
     m_displayProg = gl::makeProgram({{GL_VERTEX_SHADER, kShader_fullscreen_vert},
                                      {GL_FRAGMENT_SHADER, kShader_colorize_frag}});
     glCreateVertexArrays(1, &m_vao); // core profile requires a bound VAO even with no attributes
     glCreateBuffers(1, &m_orbitBuf);
+    glCreateBuffers(1, &m_blaBuf);
+    glCreateBuffers(1, &m_blaRadiusBuf);
 }
 
 void Renderer::shutdown()
 {
-    glDeleteProgram(m_iterProg);
+    for (auto& [key, prog] : m_iterProgs) glDeleteProgram(prog);
+    m_iterProgs.clear();
     glDeleteProgram(m_displayProg);
     glDeleteTextures(1, &m_front.tex);
     glDeleteTextures(1, &m_work.tex);
     glDeleteVertexArrays(1, &m_vao);
     glDeleteBuffers(1, &m_orbitBuf);
+    glDeleteBuffers(1, &m_blaBuf);
+    glDeleteBuffers(1, &m_blaRadiusBuf);
+}
+
+void Renderer::uploadBla(const BlaTable& t)
+{
+    // Never upload an empty buffer: binding a zero-sized SSBO is an error.
+    GpuBla dummy{};
+    const void* data = t.entries.empty() ? static_cast<const void*>(&dummy) : t.entries.data();
+    size_t bytes = std::max<size_t>(sizeof(GpuBla), t.entries.size() * sizeof(GpuBla));
+    glNamedBufferData(m_blaBuf, GLsizeiptr(bytes), data, GL_STATIC_DRAW);
+    float noRadius = -1e30f;
+    glNamedBufferData(m_blaRadiusBuf, GLsizeiptr(std::max<size_t>(1, t.logR.size()) * sizeof(float)),
+                      t.logR.empty() ? &noRadius : t.logR.data(), GL_STATIC_DRAW);
+    m_blaOffset = t.levelOffset;
+    m_blaCount = t.levelCount;
+    m_blaOffset.resize(32, 0); // the shader declares fixed-size arrays of 32 levels
+    m_blaCount.resize(32, 0);
 }
 
 void Renderer::uploadOrbit(const std::vector<std::complex<double>>& orbit)
@@ -41,6 +61,19 @@ void Renderer::uploadOrbit(const std::vector<std::complex<double>>& orbit)
     }
     glNamedBufferData(m_orbitBuf, GLsizeiptr(data.size() * sizeof(float)), data.data(), GL_STATIC_DRAW);
     m_refLen = int(orbit.size());
+}
+
+GLuint Renderer::iterProgram(int power, bool bla)
+{
+    auto key = std::make_pair(power, bla);
+    if (auto it = m_iterProgs.find(key); it != m_iterProgs.end()) return it->second;
+    // Insert the specialisation constants right after the "#version" line.
+    std::string src = kShader_iterate_comp;
+    size_t eol = src.find('\n');
+    src.insert(eol + 1, "#define POWER " + std::to_string(power) + "\n#define USE_BLA " + (bla ? "1" : "0") + "\n");
+    GLuint prog = gl::makeProgram({{GL_COMPUTE_SHADER, src}});
+    m_iterProgs.emplace(key, prog);
+    return prog;
 }
 
 void Renderer::ensureLayer(Layer& l, int w, int h)
@@ -83,7 +116,9 @@ bool Renderer::runJob(double budgetMs)
 {
     if (!jobActive() || m_refLen == 0) return false;
 
-    GLuint g = m_iterProg;
+    const int levels = int(std::count_if(m_blaCount.begin(), m_blaCount.end(), [](int c) { return c > 0; })) + 1;
+    const bool useBla = m_job.useBla && levels > 1;
+    GLuint g = iterProgram(m_job.power, useBla);
     glUseProgram(g);
     glProgramUniform1i(g, glGetUniformLocation(g, "uRefLen"), m_refLen);
     glProgramUniform2f(g, glGetUniformLocation(g, "uRefOffset"), m_job.refOffsetX, m_job.refOffsetY);
@@ -91,10 +126,16 @@ bool Renderer::runJob(double budgetMs)
     glProgramUniform1i(g, glGetUniformLocation(g, "uPixelSizeE"), m_job.texelSizeE);
     glProgramUniform1i(g, glGetUniformLocation(g, "uMaxIter"), m_job.maxIter);
     glProgramUniform1f(g, glGetUniformLocation(g, "uBailout"), m_job.bailout);
-    glProgramUniform1i(g, glGetUniformLocation(g, "uPower"), m_job.power);
     glProgramUniform1i(g, glGetUniformLocation(g, "uJulia"), m_job.julia ? 1 : 0);
+    if (useBla) {
+        glProgramUniform1i(g, glGetUniformLocation(g, "uBlaLevels"), levels);
+        glProgramUniform1iv(g, glGetUniformLocation(g, "uBlaOffset"), 32, m_blaOffset.data());
+        glProgramUniform1iv(g, glGetUniformLocation(g, "uBlaCount"), 32, m_blaCount.data());
+    }
     const GLint tileLoc = glGetUniformLocation(g, "uTileOrigin");
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_orbitBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_blaBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_blaRadiusBuf);
     glBindImageTexture(0, m_work.tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
 
     // Dispatch in batches sized from the measured cost per tile, then glFinish() to measure.
