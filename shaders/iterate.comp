@@ -1,10 +1,15 @@
 #version 460
 // Perturbation with *rescaled* deltas: unlimited zoom depth with 32-bit floats.
 //
+// Formula: z -> z^p + c. Mandelbrot plane: pixel = c (z_0 = seed). Julia plane: pixel = z_0.
+//
 // The CPU computed one reference orbit Z_n in arbitrary precision. Each pixel only tracks its
-// difference delta_n = z_n - Z_n, which obeys (for z -> z^2 + c):
+// difference delta_n = z_n - Z_n, which obeys (shown for p = 2):
 //
 //     delta_{n+1} = 2 Z_n delta_n + delta_n^2 + dc,      dc = c_pixel - c_ref
+//
+// Mandelbrot: delta_0 = 0,                   dc = pixel offset
+// Julia:      delta_0 = pixel offset,        dc = 0
 //
 // A float has plenty of *precision* for delta but not enough *range*: below ~1e-38 it flushes to
 // zero. So delta is stored as  delta = w * 2^se  with |w| ~ 1 and an integer exponent se.
@@ -24,6 +29,8 @@ uniform float uPixelSizeM;  // pixel size = uPixelSizeM * 2^uPixelSizeE
 uniform int   uPixelSizeE;
 uniform int   uMaxIter;
 uniform float uBailout;
+uniform int   uPower;       // p >= 2
+uniform bool  uJulia;
 
 vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 
@@ -31,18 +38,38 @@ vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y *
 float scale2(float v, int e) { return e < -149 ? 0.0 : ldexp(v, clamp(e, -149, 127)); }
 vec2  scale2(vec2 v, int e)  { return e < -149 ? vec2(0.0) : ldexp(v, ivec2(clamp(e, -149, 127))); }
 
+// ((Z + delta)^p - Z^p) / S  with delta = w * S, i.e.  sum_k C(p,k) Z^(p-k) S^(k-1) w^k.
+// Evaluated with Horner's scheme in u = delta:  w * sum_k C(p,k) Z^(p-k) u^(k-1).
+vec2 perturb(vec2 Zm, vec2 w, float S)
+{
+    if (uPower == 2) return 2.0 * cmul(Zm, w) + S * cmul(w, w); // fast path (uniform branch)
+    vec2 u = w * S;
+    vec2 acc = vec2(1.0, 0.0); // k = p term: C(p,p) Z^0
+    vec2 Zp = vec2(1.0, 0.0);
+    float coef = 1.0;
+    for (int k = uPower - 1; k >= 1; --k) {
+        Zp = cmul(Zp, Zm);                                // Z^(p-k)
+        coef = coef * float(k + 1) / float(uPower - k);   // C(p,k) from C(p,k+1)
+        acc = cmul(acc, u) + coef * Zp;
+    }
+    return cmul(w, acc);
+}
+
 void main()
 {
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uIter);
     if (any(greaterThanEqual(pix, size))) return;
 
-    // dc = dcM * 2^dcE   (dcM is a few thousand at most: an offset in pixels times a mantissa)
-    vec2 dcM = (vec2(pix) + 0.5 - 0.5 * vec2(size) + uRefOffset) * uPixelSizeM;
-    int dcE = uPixelSizeE;
+    // Pixel offset from the reference point: dM * 2^dE  (dM is at most a few thousand).
+    vec2 dM = (vec2(pix) + 0.5 - 0.5 * vec2(size) + uRefOffset) * uPixelSizeM;
+    int dE = uPixelSizeE;
 
-    vec2 w = vec2(0.0);       // delta_0 = 0: every pixel starts at z_0 = Z_0 = 0
-    int se = dcE;             // delta = w * 2^se
+    // Mandelbrot: dc = offset, delta_0 = 0.   Julia: dc = 0, delta_0 = offset.
+    vec2 dcM = uJulia ? vec2(0.0) : dM;
+    int dcE = dE;
+    vec2 w = uJulia ? dM : vec2(0.0);
+    int se = dE;              // delta = w * 2^se
     float S = scale2(1.0, se);
     vec2 dcS = dcM;           // dc / 2^se
 
@@ -52,7 +79,7 @@ void main()
     float R2 = uBailout * uBailout;
 
     while (n < uMaxIter) {
-        w = 2.0 * cmul(Z[m], w) + S * cmul(w, w) + dcS;
+        w = perturb(Z[m], w, S) + dcS;
         ++m;
         ++n;
 
@@ -87,6 +114,6 @@ void main()
     }
 
     float v = -1.0;
-    if (n < uMaxIter) v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout));
+    if (n < uMaxIter) v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout)) / log2(float(uPower));
     imageStore(uIter, pix, vec4(v));
 }

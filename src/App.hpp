@@ -17,6 +17,9 @@ struct AppOptions {
     std::string centerRe = "-0.5", centerIm = "0";
     double depth = 0.0;         // zoom as a power of ten (image height = 3 * 10^-depth)
     int maxIter = 1000;
+    int power = 2;
+    bool julia = false;
+    std::string juliaRe, juliaIm;
 };
 
 // The camera: an arbitrary-precision centre plus a pixel size with unbounded exponent.
@@ -42,11 +45,16 @@ private:
     mpfr_prec_t requiredPrecision() const;
     double zoomDepth() const; // log10 of the zoom factor
     void markParamsChanged() { ++m_paramsVersion; m_dirty = true; }
+    BigComplex pointUnderCursor() const;
+    void setJulia(bool julia, bool cFromCursor);
 
     AppOptions m_opts;
     GLFWwindow* m_window = nullptr;
     Renderer m_renderer;
     View m_view;
+    View m_otherPlaneView;   // camera of the plane (Mandelbrot/Julia) we're not looking at
+    bool m_otherPlaneViewValid = false;
+    bool m_juliaKeyWasDown = false;
     FractalParams m_params;
     uint64_t m_paramsVersion = 1;
     ColorParams m_color;

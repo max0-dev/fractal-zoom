@@ -24,6 +24,8 @@ struct ComputeParams {
     int pixelSizeE = 0;
     int maxIter = 1000;
     float bailout = 256.0f;
+    int power = 2;
+    bool julia = false;
 };
 
 class Renderer {

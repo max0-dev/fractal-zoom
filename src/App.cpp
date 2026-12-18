@@ -75,6 +75,13 @@ App::App(const AppOptions& opts) : m_opts(opts)
     if (!m_view.center.re.set(m_opts.centerRe) || !m_view.center.im.set(m_opts.centerIm))
         throw std::runtime_error("could not parse --center");
     m_params.maxIter = m_opts.maxIter;
+    m_params.power = std::clamp(m_opts.power, 2, 8);
+    if (m_opts.julia) {
+        m_params.julia = true;
+        m_params.juliaC.setPrecision(m_view.center.precision());
+        if (!m_params.juliaC.re.set(m_opts.juliaRe) || !m_params.juliaC.im.set(m_opts.juliaIm))
+            throw std::runtime_error("could not parse --julia");
+    }
 }
 
 App::~App()
@@ -142,6 +149,40 @@ void App::handleInput()
     }
     m_lastX = cx;
     m_lastY = cy;
+
+    // J: toggle Mandelbrot <-> Julia. Entering Julia takes c from the point under the cursor.
+    bool jDown = glfwGetKey(m_window, GLFW_KEY_J) == GLFW_PRESS && !io.WantCaptureKeyboard;
+    if (jDown && !m_juliaKeyWasDown) setJulia(!m_params.julia, true);
+    m_juliaKeyWasDown = jDown;
+}
+
+BigComplex App::pointUnderCursor() const
+{
+    double cx, cy;
+    cursorOffset(cx, cy);
+    BigComplex p = m_view.center;
+    p.re.add(FloatExp(cx) * m_view.pixelSize);
+    p.im.add(FloatExp(cy) * m_view.pixelSize);
+    return p;
+}
+
+void App::setJulia(bool julia, bool cFromCursor)
+{
+    if (julia == m_params.julia) return;
+    if (julia && cFromCursor) m_params.juliaC = pointUnderCursor();
+    // Each plane keeps its own camera so toggling back and forth doesn't lose your place.
+    View current = m_view;
+    if (m_otherPlaneViewValid) {
+        m_view = m_otherPlaneView;
+    } else {
+        m_view = View{};
+        m_view.center = BigComplex(julia ? 0.0 : -0.5, 0.0, 64);
+        m_view.pixelSize = FloatExp(3.0 / std::max(m_fbH, 1));
+    }
+    m_otherPlaneView = std::move(current);
+    m_otherPlaneViewValid = true;
+    m_params.julia = julia;
+    markParamsChanged();
 }
 
 bool App::refUsable() const
@@ -218,6 +259,31 @@ void App::drawUi()
         m_params.maxIter = maxIter;
         m_dirty = true; // refUsable() decides whether the reference must be extended
     }
+    ImGui::SeparatorText("Formula  z -> z^p + c");
+    int plane = m_params.julia ? 1 : 0;
+    if (ImGui::Combo("Plane", &plane, "Mandelbrot (pixel = c)\0Julia (pixel = z0)\0")) setJulia(plane == 1, false);
+    if (ImGui::SliderInt("Power p", &m_params.power, 2, 8)) markParamsChanged();
+    if (m_params.julia) {
+        double c[2] = {m_params.juliaC.re.toDouble(), m_params.juliaC.im.toDouble()};
+        if (ImGui::DragScalarN("c", ImGuiDataType_Double, c, 2, 0.0005f, nullptr, nullptr, "%.6f")) {
+            m_params.juliaC = BigComplex(c[0], c[1], 64);
+            markParamsChanged();
+        }
+    } else {
+        double z0[2] = {m_params.seedRe, m_params.seedIm};
+        if (ImGui::DragScalarN("Seed z0", ImGuiDataType_Double, z0, 2, 0.002f, nullptr, nullptr, "%.4f")) {
+            m_params.seedRe = z0[0];
+            m_params.seedIm = z0[1];
+            markParamsChanged();
+        }
+    }
+    float bailout = float(m_params.bailout);
+    if (ImGui::SliderFloat("Bailout", &bailout, 2.0f, 1e4f, "%.0f", ImGuiSliderFlags_Logarithmic)) {
+        m_params.bailout = bailout;
+        markParamsChanged();
+    }
+    ImGui::TextDisabled("J: toggle Julia (c = point under cursor)");
+
     ImGui::SeparatorText("Colour");
     ImGui::SliderFloat("Density", &m_color.density, 0.01f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("Offset", &m_color.offset, 0.0f, 1.0f);
@@ -250,6 +316,8 @@ void App::run()
             cp.pixelSizeE = int(std::clamp<int64_t>(m_view.pixelSize.e, INT32_MIN / 2, INT32_MAX / 2));
             cp.maxIter = m_params.maxIter;
             cp.bailout = float(m_params.bailout);
+            cp.power = m_params.power;
+            cp.julia = m_params.julia;
             m_renderer.compute(cp);
             m_dirty = false;
         }

@@ -58,6 +58,8 @@ void Renderer::compute(const ComputeParams& p)
     glProgramUniform1i(g, glGetUniformLocation(g, "uPixelSizeE"), p.pixelSizeE);
     glProgramUniform1i(g, glGetUniformLocation(g, "uMaxIter"), p.maxIter);
     glProgramUniform1f(g, glGetUniformLocation(g, "uBailout"), p.bailout);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uPower"), p.power);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uJulia"), p.julia ? 1 : 0);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_orbitBuf);
     glBindImageTexture(0, m_iterTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
     glDispatchCompute((m_width + 7) / 8, (m_height + 7) / 8, 1);
