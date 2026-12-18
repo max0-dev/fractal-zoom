@@ -76,7 +76,8 @@ App::App(const AppOptions& opts) : m_opts(opts)
     m_view.center.setPrecision(requiredPrecision() + 64);
     if (!m_view.center.re.set(m_opts.centerRe) || !m_view.center.im.set(m_opts.centerIm))
         throw std::runtime_error("could not parse --center");
-    m_params.maxIter = m_opts.maxIter;
+    m_autoIter = m_opts.maxIter == 0;
+    m_params.maxIter = m_autoIter ? 1000 : m_opts.maxIter;
     m_useBla = !m_opts.noBla;
     if (m_opts.autoZoom > 0.0) { m_autoZoom = true; m_autoZoomRate = float(m_opts.autoZoom); }
     m_params.power = std::clamp(m_opts.power, 2, 8);
@@ -330,6 +331,22 @@ void App::renderStep()
     if (m_renderer.runJob(interacting ? m_budgetMs : 3.0 * m_budgetMs)) {
         m_frontImg = m_jobImg;
         m_frontImgValid = true;
+
+        // Auto iterations: deep images need more iterations, and the smallest escape count tells
+        // us roughly how many. Only ever raise, and by >= 1.5x, because raising may force the
+        // reference orbit to be extended.
+        // If nothing escaped at all we learn nothing from the image, so grow 4x (capped, because
+        // a view can genuinely lie entirely inside the set).
+        const float minIter = m_renderer.frontMinIter();
+        if (m_autoIter) {
+            double want = minIter >= 0.0f ? 2.0 * minIter + 1000.0
+                                          : (m_params.maxIter < 1000000 ? 4.0 * m_params.maxIter : 0.0);
+            if (want > m_params.maxIter) {
+                want = std::max(want, 1.5 * m_params.maxIter);
+                m_params.maxIter = int(std::min(std::ceil(want / 1000.0) * 1000.0, 50e6));
+                m_dirty = true;
+            }
+        }
         if (m_jobImg.scale < 1.0f && m_adaptiveScale) {
             // Aim for a low-res job to finish within one frame's budget. Cost ~ pixels ~ scale^2.
             double ratio = std::sqrt(m_budgetMs / std::max(m_renderer.lastJobMs(), 0.1));
@@ -404,10 +421,12 @@ void App::drawUi()
         ImGui::Text("Last image: %.0f ms at %.0f%% resolution", m_renderer.lastJobMs(), 100.0 * m_frontImg.scale);
 
     int maxIter = m_params.maxIter;
-    if (ImGui::SliderInt("Max iterations", &maxIter, 10, 1000000, "%d", ImGuiSliderFlags_Logarithmic)) {
+    if (ImGui::SliderInt("Max iterations", &maxIter, 10, 10000000, "%d", ImGuiSliderFlags_Logarithmic)) {
         m_params.maxIter = maxIter;
-        m_dirty = true; // refUsable() decides whether the reference must be extended
+        m_autoIter = false; // the user takes over
+        m_dirty = true;     // refUsable() decides whether the reference must be extended
     }
+    ImGui::Checkbox("Auto max iterations", &m_autoIter);
     ImGui::SeparatorText("Formula  z -> z^p + c");
     int plane = m_params.julia ? 1 : 0;
     if (ImGui::Combo("Plane", &plane, "Mandelbrot (pixel = c)\0Julia (pixel = z0)\0")) setJulia(plane == 1, false);

@@ -17,7 +17,7 @@ struct AppOptions {
     std::string screenshotPath; // non-empty: render until the image is complete, save it, exit
     std::string centerRe = "-0.5", centerIm = "0";
     double depth = 0.0;         // zoom as a power of ten (image height = 3 * 10^-depth)
-    int maxIter = 1000;
+    int maxIter = 0; // 0 = automatic
     int power = 2;
     bool julia = false;
     std::string juliaRe, juliaIm;
@@ -115,6 +115,7 @@ private:
     uint64_t m_blaSerial = 0;       // m_refSerial the table belongs to (0 = none)
     bool m_blaPending = false;
     bool m_useBla = true;
+    bool m_autoIter = true; // raise max iterations as the image's minimum iteration grows
     float m_blaLog2Eps = -24.0f;
 
     // Declared last on purpose: members are destroyed in reverse order, so the worker thread is

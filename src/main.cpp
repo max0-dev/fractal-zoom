@@ -10,7 +10,8 @@ static void usage()
     std::puts("usage: fractal_zoom [--size W H] [--center RE IM] [--depth D] [--iter N] [--power P]\n"
               "                    [--julia CRE CIM] [--screenshot out.png] [--autozoom RATE --frames N]\n"
               "                    [--no-bla]\n"
-              "  --depth D   zoom factor 10^D (image height = 3 * 10^-D)");
+              "  --depth D   zoom factor 10^D (image height = 3 * 10^-D)\n"
+              "  --iter N    fixed max iterations (default: automatic)");
 }
 
 int main(int argc, char** argv)
