@@ -71,6 +71,8 @@ App::App(const AppOptions& opts) : m_opts(opts)
     // Initial view from the command line.
     glfwGetFramebufferSize(m_window, &m_fbW, &m_fbH);
     m_view.pixelSize = exp2fe(std::log2(3.0 / std::max(m_fbH, 1)) - m_opts.depth * kLog2_10);
+    m_lastFbW = m_fbW;
+    m_lastFbH = m_fbH;
     m_view.center.setPrecision(requiredPrecision() + 64);
     if (!m_view.center.re.set(m_opts.centerRe) || !m_view.center.im.set(m_opts.centerIm))
         throw std::runtime_error("could not parse --center");
@@ -495,8 +497,14 @@ void App::run()
         updateReference();
         updateBla();
 
-        static int lastW = 0, lastH = 0;
-        if (m_fbW != lastW || m_fbH != lastH) { markViewChanged(); lastW = m_fbW; lastH = m_fbH; }
+        if (m_fbW != m_lastFbW || m_fbH != m_lastFbH) {
+            // Keep the visible height of the plane constant when the window is resized (tiling
+            // window managers resize new windows right after they open).
+            if (m_lastFbH > 0) m_view.pixelSize = m_view.pixelSize * FloatExp(double(m_lastFbH) / m_fbH);
+            markViewChanged();
+            m_lastFbW = m_fbW;
+            m_lastFbH = m_fbH;
+        }
         renderStep();
 
         glViewport(0, 0, m_fbW, m_fbH);

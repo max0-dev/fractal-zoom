@@ -92,6 +92,7 @@ private:
     double m_lastX = 0, m_lastY = 0;
     double m_scrollAccum = 0;
     int m_fbW = 0, m_fbH = 0;
+    int m_lastFbW = 0, m_lastFbH = 0; // to detect resizes
 
     // Reference orbit management. The worker writes m_finishedRef, the main thread picks it up.
     std::mutex m_refMutex;
