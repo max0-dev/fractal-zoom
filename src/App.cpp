@@ -67,6 +67,7 @@ App::App(const AppOptions& opts) : m_opts(opts)
     ImGui_ImplOpenGL3_Init("#version 460");
 
     m_renderer.init();
+    m_renderer.warmUp(2);
 
     // Initial view from the command line (or a --location string).
     glfwGetFramebufferSize(m_window, &m_fbW, &m_fbH);
@@ -105,6 +106,7 @@ bool App::loadLocation(const Location& loc)
     m_params.julia = loc.julia;
     if (loc.julia) m_params.juliaC = std::move(juliaC);
     m_params.power = std::clamp(loc.power, 2, 8);
+    m_renderer.warmUp(m_params.power);
     m_autoIter = loc.maxIter <= 0;
     m_params.maxIter = m_autoIter ? 1000 : loc.maxIter;
     m_otherPlaneViewValid = false;
@@ -521,7 +523,10 @@ void App::drawUi()
     if (ImGui::CollapsingHeader("Formula  z -> z^p + c", ImGuiTreeNodeFlags_DefaultOpen)) {
         int plane = m_params.julia ? 1 : 0;
         if (ImGui::Combo("Plane", &plane, "Mandelbrot (pixel = c)\0Julia (pixel = z0)\0")) setJulia(plane == 1, false);
-        if (ImGui::SliderInt("Power p", &m_params.power, 2, 8)) markParamsChanged();
+        if (ImGui::SliderInt("Power p", &m_params.power, 2, 8)) {
+            m_renderer.warmUp(m_params.power);
+            markParamsChanged();
+        }
         if (m_params.julia) {
             double c[2] = {m_params.juliaC.re.toDouble(), m_params.juliaC.im.toDouble()};
             if (ImGui::DragScalarN("c", ImGuiDataType_Double, c, 2, 0.0005f, nullptr, nullptr, "%.6f")) {

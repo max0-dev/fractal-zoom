@@ -98,6 +98,12 @@ void Renderer::ensureLayer(Layer& l, int w, int h)
 
 void Renderer::beginJob(int width, int height, const ComputeParams& params)
 {
+    // Per-tile cost estimates only carry over between similar jobs. If the kind of work changed
+    // (BLA on/off, another power, many more iterations), distrust the estimate: slow start.
+    const bool similar = params.useBla == m_job.useBla && params.power == m_job.power &&
+                         params.julia == m_job.julia && params.maxIter <= 2 * m_job.maxIter;
+    m_batchCap = similar ? 256 : 1;
+
     ensureLayer(m_work, width, height);
     glClearTexImage(m_work.tex, 0, GL_RED, GL_FLOAT, &kNotComputed);
     const uint32_t noMin = 0xFFFFFFFFu;
@@ -160,7 +166,11 @@ bool Renderer::runJob(double budgetMs)
     do {
         double remaining = budgetMs - elapsed;
         size_t batch = size_t(std::clamp(remaining / std::max(m_msPerTile, 1e-3), 1.0, 256.0));
-        batch = std::min(batch, m_tiles.size() - m_nextTile);
+        // After a change in the kind of work (see beginJob) the per-tile estimate may be far too
+        // optimistic. Like TCP slow start, begin with a single tile and double the cap per
+        // batch, so a wrong estimate costs at most one small batch.
+        batch = std::min({batch, m_batchCap, m_tiles.size() - m_nextTile});
+        m_batchCap = std::min<size_t>(m_batchCap * 2, 256);
         const auto t0 = clock::now();
         for (size_t i = 0; i < batch; ++i) {
             const Tile& t = m_tiles[m_nextTile++];

@@ -47,6 +47,9 @@ public:
     void shutdown();
     void uploadOrbit(const std::vector<std::complex<double>>& orbit);
     void uploadBla(const BlaTable& table);
+    // Compile both shader variants for this power now, so switching between them later (e.g.
+    // while a new BLA table is being built) doesn't stall a frame on shader compilation.
+    void warmUp(int power) { iterProgram(power, true); iterProgram(power, false); }
 
     // Progressive rendering. A job computes a width x height image in tiles; runJob() dispatches
     // tiles until the time budget is used up and returns true when the job just finished (the
@@ -88,6 +91,7 @@ private:
     size_t m_nextTile = 0;
     int m_tileSize = 64;
     double m_msPerTile = 1.0; // running estimate, used to size dispatch batches
+    size_t m_batchCap = 1;    // "slow start": a new job's cost may differ wildly from the last one
     double m_jobMs = 0.0, m_lastJobMs = 0.0;
     float m_frontMinIter = -1.0f;
 };
