@@ -28,6 +28,14 @@ struct View {
     FloatExp pixelSize = 3.0 / 800.0;
 };
 
+// Where a computed image layer sits in the plane (needed to reproject it later).
+struct ImageView {
+    BigComplex center;
+    FloatExp texelSize;
+    int w = 0, h = 0;
+    float scale = 1.0f; // texels per screen pixel
+};
+
 class App {
 public:
     explicit App(const AppOptions& opts);
@@ -44,7 +52,11 @@ private:
     // Bits of precision needed for the current zoom level.
     mpfr_prec_t requiredPrecision() const;
     double zoomDepth() const; // log10 of the zoom factor
-    void markParamsChanged() { ++m_paramsVersion; m_dirty = true; }
+    void markParamsChanged() { ++m_paramsVersion; markViewChanged(); }
+    void markViewChanged();
+    void startJob(float scale);
+    void renderStep();
+    LayerMap layerMap(const ImageView& img) const;
     BigComplex pointUnderCursor() const;
     void setJulia(bool julia, bool cFromCursor);
 
@@ -59,6 +71,14 @@ private:
     uint64_t m_paramsVersion = 1;
     ColorParams m_color;
     bool m_dirty = true; // view/fractal params changed => recompute
+
+    // Progressive rendering state.
+    ImageView m_frontImg, m_jobImg;
+    bool m_frontImgValid = false;
+    double m_lastViewChange = -1e9;   // glfwGetTime() of the last camera movement
+    float m_interactiveScale = 0.5f;  // resolution scale while moving (adapted automatically)
+    bool m_adaptiveScale = true;
+    float m_budgetMs = 14.0f;         // GPU time per frame spent on the fractal
     bool m_dragging = false;
     bool m_screenshotKeyWasDown = false;
     double m_lastX = 0, m_lastY = 0;

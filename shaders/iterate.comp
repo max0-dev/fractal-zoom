@@ -31,6 +31,7 @@ uniform int   uMaxIter;
 uniform float uBailout;
 uniform int   uPower;       // p >= 2
 uniform bool  uJulia;
+uniform ivec2 uTileOrigin;  // images are computed tile by tile (progressive rendering)
 
 vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 
@@ -57,7 +58,7 @@ vec2 perturb(vec2 Zm, vec2 w, float S)
 
 void main()
 {
-    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pix = uTileOrigin + ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uIter);
     if (any(greaterThanEqual(pix, size))) return;
 

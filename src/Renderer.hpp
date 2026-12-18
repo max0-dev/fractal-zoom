@@ -19,29 +19,59 @@ struct ColorParams {
 // Everything the iteration shader needs for one image. All values are relative to the
 // reference orbit, so they fit in floats regardless of zoom depth.
 struct ComputeParams {
-    float refOffsetX = 0, refOffsetY = 0; // (view centre - reference point) / pixel size
-    float pixelSizeM = 0; // pixel size = pixelSizeM * 2^pixelSizeE (unbounded range)
-    int pixelSizeE = 0;
+    float refOffsetX = 0, refOffsetY = 0; // (image centre - reference point) / texel size
+    float texelSizeM = 0;                 // texel size = texelSizeM * 2^texelSizeE (unbounded range)
+    int texelSizeE = 0;
     int maxIter = 1000;
     float bailout = 256.0f;
     int power = 2;
     bool julia = false;
 };
 
+// Maps a screen pixel to texel coordinates of an image layer:  texel = a * fragCoord + b.
+// Used to reproject an image computed for an older camera onto the current one.
+struct LayerMap {
+    float a = 1.0f, bx = 0.0f, by = 0.0f;
+};
+
 class Renderer {
 public:
     void init();
     void shutdown();
-    void resize(int width, int height);
     void uploadOrbit(const std::vector<std::complex<double>>& orbit);
-    void compute(const ComputeParams& params);
-    void display(const ColorParams& color);
+
+    // Progressive rendering. A job computes a width x height image in tiles; runJob() dispatches
+    // tiles until the time budget is used up and returns true when the job just finished (the
+    // work image then becomes the front image).
+    void beginJob(int width, int height, const ComputeParams& params);
+    bool runJob(double budgetMs);
+    bool jobActive() const { return m_nextTile < m_tiles.size(); }
+    float jobProgress() const { return m_tiles.empty() ? 1.0f : float(m_nextTile) / float(m_tiles.size()); }
+    double lastJobMs() const { return m_lastJobMs; } // GPU time of the last completed job
+
+    bool frontValid() const { return m_front.tex != 0; }
+    void display(const ColorParams& color, const LayerMap& front, const LayerMap& work);
 
 private:
-    int m_width = 0, m_height = 0;
+    struct Layer {
+        GLuint tex = 0;
+        int w = 0, h = 0;
+    };
+    struct Tile {
+        int x, y;
+    };
+    static void ensureLayer(Layer& l, int w, int h);
+
     GLuint m_iterProg = 0, m_displayProg = 0;
-    GLuint m_iterTex = 0;
     GLuint m_orbitBuf = 0;
     int m_refLen = 0;
     GLuint m_vao = 0;
+
+    Layer m_front, m_work;
+    ComputeParams m_job;
+    std::vector<Tile> m_tiles;
+    size_t m_nextTile = 0;
+    int m_tileSize = 64;
+    double m_msPerTile = 1.0; // running estimate, used to size dispatch batches
+    double m_jobMs = 0.0, m_lastJobMs = 0.0;
 };

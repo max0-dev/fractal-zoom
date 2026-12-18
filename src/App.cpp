@@ -133,7 +133,7 @@ void App::handleInput()
         m_view.center.im.add(FloatExp(cy * (1.0 - factor)) * m_view.pixelSize);
         m_view.pixelSize = m_view.pixelSize * FloatExp(factor);
         m_scrollAccum = 0.0;
-        m_dirty = true;
+        markViewChanged();
         // Grow the centre's precision as we go deeper (with headroom, so we rarely reallocate).
         if (m_view.center.precision() < requiredPrecision()) m_view.center.setPrecision(requiredPrecision() + 64);
     }
@@ -145,7 +145,7 @@ void App::handleInput()
     if (m_dragging && (cx != m_lastX || cy != m_lastY)) {
         m_view.center.re.add(FloatExp(m_lastX - cx) * m_view.pixelSize);
         m_view.center.im.add(FloatExp(m_lastY - cy) * m_view.pixelSize);
-        m_dirty = true;
+        markViewChanged();
     }
     m_lastX = cx;
     m_lastY = cy;
@@ -193,7 +193,75 @@ bool App::refUsable() const
            (m_ref->escaped || m_ref->maxIter >= m_params.maxIter);
 }
 
-bool App::imageComplete() const { return refUsable() && !m_refPending && !m_dirty; }
+bool App::imageComplete() const
+{
+    return refUsable() && !m_refPending && !m_dirty && !m_renderer.jobActive() && m_frontImgValid &&
+           m_frontImg.scale == 1.0f;
+}
+
+void App::markViewChanged()
+{
+    m_dirty = true;
+    m_lastViewChange = glfwGetTime();
+}
+
+LayerMap App::layerMap(const ImageView& img) const
+{
+    // A screen pixel x (gl_FragCoord, pixel centre) is the complex point  C + (x - W/2) * ps.
+    // In the layer that point has texel coordinate  (point - C_L) / t_L + w_L / 2, so
+    //     texel = x * a + b,   a = ps / t_L,   b = -W/2 * a + (C - C_L) / t_L + w_L / 2.
+    LayerMap m;
+    m.a = float((m_view.pixelSize / img.texelSize).toDouble());
+    m.bx = float(-0.5 * m_fbW * m.a + (diff(m_view.center.re, img.center.re) / img.texelSize).toDouble() + 0.5 * img.w);
+    m.by = float(-0.5 * m_fbH * m.a + (diff(m_view.center.im, img.center.im) / img.texelSize).toDouble() + 0.5 * img.h);
+    return m;
+}
+
+void App::startJob(float scale)
+{
+    // A job that is replaced before finishing at reduced resolution means the scale is too
+    // ambitious for this GPU / location: back off.
+    if (m_renderer.jobActive() && m_jobImg.scale < 1.0f && m_adaptiveScale)
+        m_interactiveScale = std::max(0.1f, m_interactiveScale * 0.85f);
+
+    m_jobImg.center = m_view.center;
+    m_jobImg.w = std::max(1, int(std::lround(m_fbW * scale)));
+    m_jobImg.h = std::max(1, int(std::lround(m_fbH * scale)));
+    m_jobImg.scale = scale;
+    m_jobImg.texelSize = m_view.pixelSize * FloatExp(double(m_fbW) / m_jobImg.w);
+
+    ComputeParams cp;
+    cp.refOffsetX = float((diff(m_view.center.re, m_ref->point.re) / m_jobImg.texelSize).toDouble());
+    cp.refOffsetY = float((diff(m_view.center.im, m_ref->point.im) / m_jobImg.texelSize).toDouble());
+    cp.texelSizeM = float(m_jobImg.texelSize.m);
+    cp.texelSizeE = int(std::clamp<int64_t>(m_jobImg.texelSize.e, INT32_MIN / 2, INT32_MAX / 2));
+    cp.maxIter = m_params.maxIter;
+    cp.bailout = float(m_params.bailout);
+    cp.power = m_params.power;
+    cp.julia = m_params.julia;
+    m_renderer.beginJob(m_jobImg.w, m_jobImg.h, cp);
+    m_dirty = false;
+}
+
+void App::renderStep()
+{
+    const bool interacting = glfwGetTime() - m_lastViewChange < 0.3;
+    // Start a new job when the image is stale, or upgrade a low-res image once the user stops.
+    const bool upgrade = !m_renderer.jobActive() && m_frontImgValid && m_frontImg.scale < 1.0f && !interacting;
+    if ((m_dirty || upgrade) && refUsable()) startJob(interacting ? m_interactiveScale : 1.0f);
+
+    if (!m_renderer.jobActive()) return;
+    if (m_renderer.runJob(interacting ? m_budgetMs : 3.0 * m_budgetMs)) {
+        m_frontImg = m_jobImg;
+        m_frontImgValid = true;
+        if (m_jobImg.scale < 1.0f && m_adaptiveScale) {
+            // Aim for a low-res job to finish within one frame's budget. Cost ~ pixels ~ scale^2.
+            double ratio = std::sqrt(m_budgetMs / std::max(m_renderer.lastJobMs(), 0.1));
+            float target = float(std::clamp(m_interactiveScale * ratio, 0.1, 1.0));
+            m_interactiveScale += 0.5f * (target - m_interactiveScale);
+        }
+    }
+}
 
 void App::updateReference()
 {
@@ -253,6 +321,10 @@ void App::drawUi()
     if (m_ref)
         ImGui::Text("Reference: %zu iterations%s", m_ref->z.size(), m_ref->escaped ? " (escaped)" : "");
     if (m_refPending) ImGui::Text("Computing reference... %d", m_refProgress.load());
+    if (m_renderer.jobActive())
+        ImGui::ProgressBar(m_renderer.jobProgress(), {-1, 0}, m_jobImg.scale < 1.0f ? "preview" : "rendering");
+    else
+        ImGui::Text("Last image: %.0f ms at %.0f%% resolution", m_renderer.lastJobMs(), 100.0 * m_frontImg.scale);
 
     int maxIter = m_params.maxIter;
     if (ImGui::SliderInt("Max iterations", &maxIter, 10, 1000000, "%d", ImGuiSliderFlags_Logarithmic)) {
@@ -284,6 +356,11 @@ void App::drawUi()
     }
     ImGui::TextDisabled("J: toggle Julia (c = point under cursor)");
 
+    ImGui::SeparatorText("Performance");
+    ImGui::Checkbox("Adaptive preview resolution", &m_adaptiveScale);
+    ImGui::SliderFloat("Preview resolution", &m_interactiveScale, 0.1f, 1.0f, "%.2f");
+    ImGui::SliderFloat("GPU budget / frame (ms)", &m_budgetMs, 4.0f, 50.0f, "%.0f");
+
     ImGui::SeparatorText("Colour");
     ImGui::SliderFloat("Density", &m_color.density, 0.01f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("Offset", &m_color.offset, 0.0f, 1.0f);
@@ -305,25 +382,14 @@ void App::run()
         drawUi();
         updateReference();
 
-        m_renderer.resize(m_fbW, m_fbH);
         static int lastW = 0, lastH = 0;
-        if (m_fbW != lastW || m_fbH != lastH) { m_dirty = true; lastW = m_fbW; lastH = m_fbH; }
-        if (m_dirty && refUsable()) {
-            ComputeParams cp;
-            cp.refOffsetX = float((diff(m_view.center.re, m_ref->point.re) / m_view.pixelSize).toDouble());
-            cp.refOffsetY = float((diff(m_view.center.im, m_ref->point.im) / m_view.pixelSize).toDouble());
-            cp.pixelSizeM = float(m_view.pixelSize.m);
-            cp.pixelSizeE = int(std::clamp<int64_t>(m_view.pixelSize.e, INT32_MIN / 2, INT32_MAX / 2));
-            cp.maxIter = m_params.maxIter;
-            cp.bailout = float(m_params.bailout);
-            cp.power = m_params.power;
-            cp.julia = m_params.julia;
-            m_renderer.compute(cp);
-            m_dirty = false;
-        }
+        if (m_fbW != lastW || m_fbH != lastH) { markViewChanged(); lastW = m_fbW; lastH = m_fbH; }
+        renderStep();
 
         glViewport(0, 0, m_fbW, m_fbH);
-        m_renderer.display(m_color);
+        LayerMap frontMap = m_frontImgValid ? layerMap(m_frontImg) : LayerMap{};
+        LayerMap workMap = m_renderer.jobActive() ? layerMap(m_jobImg) : LayerMap{};
+        m_renderer.display(m_color, frontMap, workMap);
 
         // Screenshot of the fractal only (taken before the UI is drawn on top).
         bool key = glfwGetKey(m_window, GLFW_KEY_F12) == GLFW_PRESS;

@@ -3,6 +3,14 @@
 #include "EmbeddedShaders.hpp"
 #include "GlUtil.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+
+namespace {
+constexpr float kNotComputed = -2.0f; // sentinel written into the work image before a job
+}
+
 void Renderer::init()
 {
     m_iterProg = gl::makeProgram({{GL_COMPUTE_SHADER, kShader_iterate_comp}});
@@ -16,7 +24,8 @@ void Renderer::shutdown()
 {
     glDeleteProgram(m_iterProg);
     glDeleteProgram(m_displayProg);
-    glDeleteTextures(1, &m_iterTex);
+    glDeleteTextures(1, &m_front.tex);
+    glDeleteTextures(1, &m_work.tex);
     glDeleteVertexArrays(1, &m_vao);
     glDeleteBuffers(1, &m_orbitBuf);
 }
@@ -34,40 +43,93 @@ void Renderer::uploadOrbit(const std::vector<std::complex<double>>& orbit)
     m_refLen = int(orbit.size());
 }
 
-void Renderer::resize(int width, int height)
+void Renderer::ensureLayer(Layer& l, int w, int h)
 {
-    if (width == m_width && height == m_height) return;
-    m_width = width;
-    m_height = height;
-    glDeleteTextures(1, &m_iterTex);
-    // One 32-bit float per pixel: the smooth iteration count.
-    glCreateTextures(GL_TEXTURE_2D, 1, &m_iterTex);
-    glTextureStorage2D(m_iterTex, 1, GL_R32F, width, height);
-    glTextureParameteri(m_iterTex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTextureParameteri(m_iterTex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (l.tex && l.w == w && l.h == h) return;
+    glDeleteTextures(1, &l.tex);
+    // One 32-bit float per texel: the smooth iteration count (immutable storage => fixed size).
+    glCreateTextures(GL_TEXTURE_2D, 1, &l.tex);
+    glTextureStorage2D(l.tex, 1, GL_R32F, w, h);
+    glTextureParameteri(l.tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(l.tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    l.w = w;
+    l.h = h;
 }
 
-void Renderer::compute(const ComputeParams& p)
+void Renderer::beginJob(int width, int height, const ComputeParams& params)
 {
-    if (m_refLen == 0) return;
+    ensureLayer(m_work, width, height);
+    glClearTexImage(m_work.tex, 0, GL_RED, GL_FLOAT, &kNotComputed);
+    m_job = params;
+
+    // Smaller tiles when pixels are expensive, so a single dispatch never runs long enough to
+    // stall the UI (or trip the driver's GPU hang detection).
+    m_tileSize = params.maxIter <= 20000 ? 64 : params.maxIter <= 200000 ? 32 : 16;
+    m_tiles.clear();
+    for (int y = 0; y < height; y += m_tileSize)
+        for (int x = 0; x < width; x += m_tileSize) m_tiles.push_back({x, y});
+    // Centre first: that's where the user is looking (and usually where the zoom is heading).
+    auto dist = [&](const Tile& t) {
+        float dx = float(t.x + m_tileSize / 2) - 0.5f * float(width);
+        float dy = float(t.y + m_tileSize / 2) - 0.5f * float(height);
+        return dx * dx + dy * dy;
+    };
+    std::sort(m_tiles.begin(), m_tiles.end(), [&](const Tile& a, const Tile& b) { return dist(a) < dist(b); });
+    m_nextTile = 0;
+    m_jobMs = 0.0;
+}
+
+bool Renderer::runJob(double budgetMs)
+{
+    if (!jobActive() || m_refLen == 0) return false;
+
     GLuint g = m_iterProg;
     glUseProgram(g);
     glProgramUniform1i(g, glGetUniformLocation(g, "uRefLen"), m_refLen);
-    glProgramUniform2f(g, glGetUniformLocation(g, "uRefOffset"), p.refOffsetX, p.refOffsetY);
-    glProgramUniform1f(g, glGetUniformLocation(g, "uPixelSizeM"), p.pixelSizeM);
-    glProgramUniform1i(g, glGetUniformLocation(g, "uPixelSizeE"), p.pixelSizeE);
-    glProgramUniform1i(g, glGetUniformLocation(g, "uMaxIter"), p.maxIter);
-    glProgramUniform1f(g, glGetUniformLocation(g, "uBailout"), p.bailout);
-    glProgramUniform1i(g, glGetUniformLocation(g, "uPower"), p.power);
-    glProgramUniform1i(g, glGetUniformLocation(g, "uJulia"), p.julia ? 1 : 0);
+    glProgramUniform2f(g, glGetUniformLocation(g, "uRefOffset"), m_job.refOffsetX, m_job.refOffsetY);
+    glProgramUniform1f(g, glGetUniformLocation(g, "uPixelSizeM"), m_job.texelSizeM);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uPixelSizeE"), m_job.texelSizeE);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uMaxIter"), m_job.maxIter);
+    glProgramUniform1f(g, glGetUniformLocation(g, "uBailout"), m_job.bailout);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uPower"), m_job.power);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uJulia"), m_job.julia ? 1 : 0);
+    const GLint tileLoc = glGetUniformLocation(g, "uTileOrigin");
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_orbitBuf);
-    glBindImageTexture(0, m_iterTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-    glDispatchCompute((m_width + 7) / 8, (m_height + 7) / 8, 1);
+    glBindImageTexture(0, m_work.tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
+
+    // Dispatch in batches sized from the measured cost per tile, then glFinish() to measure.
+    // (glFinish stalls the CPU until the GPU is done; that's acceptable here because the
+    // only other thing this thread does is draw the UI.)
+    using clock = std::chrono::steady_clock;
+    const auto start = clock::now();
+    double elapsed = 0.0;
+    do {
+        double remaining = budgetMs - elapsed;
+        size_t batch = size_t(std::clamp(remaining / std::max(m_msPerTile, 1e-3), 1.0, 256.0));
+        batch = std::min(batch, m_tiles.size() - m_nextTile);
+        const auto t0 = clock::now();
+        for (size_t i = 0; i < batch; ++i) {
+            const Tile& t = m_tiles[m_nextTile++];
+            glProgramUniform2i(g, tileLoc, t.x, t.y);
+            glDispatchCompute(GLuint(m_tileSize / 8), GLuint(m_tileSize / 8), 1);
+        }
+        glFinish();
+        const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+        m_msPerTile = 0.7 * m_msPerTile + 0.3 * (ms / double(batch));
+        elapsed = std::chrono::duration<double, std::milli>(clock::now() - start).count();
+    } while (jobActive() && elapsed < budgetMs);
+    m_jobMs += elapsed;
+
     // Make the image writes visible to the texture fetches in the display pass.
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+
+    if (jobActive()) return false;
+    std::swap(m_front, m_work); // finished: the work image becomes the displayed one
+    m_lastJobMs = m_jobMs;
+    return true;
 }
 
-void Renderer::display(const ColorParams& c)
+void Renderer::display(const ColorParams& c, const LayerMap& front, const LayerMap& work)
 {
     GLuint p = m_displayProg;
     glUseProgram(p);
@@ -79,7 +141,14 @@ void Renderer::display(const ColorParams& c)
     glProgramUniform1f(p, glGetUniformLocation(p, "uOffset"), c.offset);
     glProgramUniform1i(p, glGetUniformLocation(p, "uMapping"), c.mapping);
     glProgramUniform3fv(p, glGetUniformLocation(p, "uInterior"), 1, c.interior);
-    glBindTextureUnit(0, m_iterTex);
+    glProgramUniform3f(p, glGetUniformLocation(p, "uFrontMap"), front.a, front.bx, front.by);
+    glProgramUniform3f(p, glGetUniformLocation(p, "uWorkMap"), work.a, work.bx, work.by);
+    glProgramUniform1i(p, glGetUniformLocation(p, "uFrontValid"), m_front.tex ? 1 : 0);
+    glProgramUniform1i(p, glGetUniformLocation(p, "uWorkValid"), jobActive() ? 1 : 0);
+    glProgramUniform1i(p, glGetUniformLocation(p, "uFront"), 0);
+    glProgramUniform1i(p, glGetUniformLocation(p, "uWork"), 1);
+    glBindTextureUnit(0, m_front.tex);
+    glBindTextureUnit(1, m_work.tex);
     glBindVertexArray(m_vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
