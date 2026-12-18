@@ -20,6 +20,8 @@ struct AppOptions {
     int power = 2;
     bool julia = false;
     std::string juliaRe, juliaIm;
+    double autoZoom = 0.0; // > 0: start auto-zooming at this many doublings per second
+    int frames = 0;        // > 0: quit after this many frames and print timing statistics
 };
 
 // The camera: an arbitrary-precision centre plus a pixel size with unbounded exponent.
@@ -78,6 +80,10 @@ private:
     double m_lastViewChange = -1e9;   // glfwGetTime() of the last camera movement
     float m_interactiveScale = 0.5f;  // resolution scale while moving (adapted automatically)
     bool m_adaptiveScale = true;
+    bool m_autoZoom = false;
+    float m_autoZoomRate = 1.0f;      // zoom doublings per second
+    bool m_spaceWasDown = false;
+    double m_lastFrameTime = 0.0;
     float m_budgetMs = 14.0f;         // GPU time per frame spent on the fractal
     bool m_dragging = false;
     bool m_screenshotKeyWasDown = false;

@@ -75,6 +75,7 @@ App::App(const AppOptions& opts) : m_opts(opts)
     if (!m_view.center.re.set(m_opts.centerRe) || !m_view.center.im.set(m_opts.centerIm))
         throw std::runtime_error("could not parse --center");
     m_params.maxIter = m_opts.maxIter;
+    if (m_opts.autoZoom > 0.0) { m_autoZoom = true; m_autoZoomRate = float(m_opts.autoZoom); }
     m_params.power = std::clamp(m_opts.power, 2, 8);
     if (m_opts.julia) {
         m_params.julia = true;
@@ -137,6 +138,19 @@ void App::handleInput()
         // Grow the centre's precision as we go deeper (with headroom, so we rarely reallocate).
         if (m_view.center.precision() < requiredPrecision()) m_view.center.setPrecision(requiredPrecision() + 64);
     }
+
+    // Auto zoom (Space): continuous zoom towards the screen centre; steer by dragging.
+    bool space = glfwGetKey(m_window, GLFW_KEY_SPACE) == GLFW_PRESS && !io.WantCaptureKeyboard;
+    if (space && !m_spaceWasDown) m_autoZoom = !m_autoZoom;
+    m_spaceWasDown = space;
+    if (m_autoZoom) {
+        double now = glfwGetTime();
+        double dt = std::min(now - m_lastFrameTime, 0.1);
+        m_view.pixelSize = m_view.pixelSize * FloatExp(std::exp2(-m_autoZoomRate * dt));
+        if (m_view.center.precision() < requiredPrecision()) m_view.center.setPrecision(requiredPrecision() + 64);
+        markViewChanged();
+    }
+    m_lastFrameTime = glfwGetTime();
 
     // Drag to pan.
     bool down = glfwGetMouseButton(m_window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
@@ -356,6 +370,11 @@ void App::drawUi()
     }
     ImGui::TextDisabled("J: toggle Julia (c = point under cursor)");
 
+    ImGui::Checkbox("Auto zoom (Space)", &m_autoZoom);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##rate", &m_autoZoomRate, -4.0f, 8.0f, "%.1f x2/s");
+
     ImGui::SeparatorText("Performance");
     ImGui::Checkbox("Adaptive preview resolution", &m_adaptiveScale);
     ImGui::SliderFloat("Preview resolution", &m_interactiveScale, 0.1f, 1.0f, "%.2f");
@@ -370,7 +389,31 @@ void App::drawUi()
 
 void App::run()
 {
+    // Frame-time statistics for --frames (benchmark mode).
+    int frame = 0;
+    double statStart = glfwGetTime(), worst = 0.0, prev = statStart, total = 0.0;
+    int statFrames = 0;
+    m_lastFrameTime = glfwGetTime();
+
     while (!glfwWindowShouldClose(m_window)) {
+        if (m_opts.frames > 0) {
+            double now = glfwGetTime(), dt = now - prev;
+            prev = now;
+            if (frame > 0) { worst = std::max(worst, dt); total += dt; ++statFrames; }
+            if (now - statStart >= 1.0) {
+                std::printf("depth 10^%-8.2f %5.1f fps (worst frame %5.1f ms)  preview %.2f (last job %.1f ms)  ref %s\n",
+                            zoomDepth(), statFrames / (now - statStart), worst * 1e3, m_interactiveScale,
+                            m_renderer.lastJobMs(), m_refPending ? "computing" : "ok");
+                statStart = now;
+                statFrames = 0;
+                worst = 0.0;
+            }
+            if (++frame > m_opts.frames) {
+                std::printf("average %.2f ms/frame over %d frames, final depth 10^%.2f\n", 1e3 * total / (frame - 2),
+                            frame - 2, zoomDepth());
+                break;
+            }
+        }
         glfwPollEvents();
         glfwGetFramebufferSize(m_window, &m_fbW, &m_fbH);
         if (m_fbW == 0 || m_fbH == 0) { glfwWaitEvents(); continue; } // minimised

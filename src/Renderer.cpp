@@ -101,6 +101,9 @@ bool Renderer::runJob(double budgetMs)
     // (glFinish stalls the CPU until the GPU is done; that's acceptable here because the
     // only other thing this thread does is draw the UI.)
     using clock = std::chrono::steady_clock;
+    // Drain previously queued work (last frame's display pass and buffer swap) first, so the
+    // timings below measure only our own dispatches.
+    glFinish();
     const auto start = clock::now();
     double elapsed = 0.0;
     do {
