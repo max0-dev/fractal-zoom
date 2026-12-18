@@ -68,25 +68,65 @@ App::App(const AppOptions& opts) : m_opts(opts)
 
     m_renderer.init();
 
-    // Initial view from the command line.
+    // Initial view from the command line (or a --location string).
     glfwGetFramebufferSize(m_window, &m_fbW, &m_fbH);
-    m_view.pixelSize = exp2fe(std::log2(3.0 / std::max(m_fbH, 1)) - m_opts.depth * kLog2_10);
     m_lastFbW = m_fbW;
     m_lastFbH = m_fbH;
-    m_view.center.setPrecision(requiredPrecision() + 64);
-    if (!m_view.center.re.set(m_opts.centerRe) || !m_view.center.im.set(m_opts.centerIm))
-        throw std::runtime_error("could not parse --center");
-    m_autoIter = m_opts.maxIter == 0;
-    m_params.maxIter = m_autoIter ? 1000 : m_opts.maxIter;
+    Location start;
+    if (!m_opts.location.empty()) {
+        auto parsed = Location::parse(m_opts.location);
+        if (!parsed) throw std::runtime_error("could not parse --location");
+        start = *parsed;
+    } else {
+        start.re = m_opts.centerRe;
+        start.im = m_opts.centerIm;
+        start.depth = m_opts.depth;
+        start.maxIter = m_opts.maxIter;
+        start.power = m_opts.power;
+        start.julia = m_opts.julia;
+        if (m_opts.julia) { start.juliaRe = m_opts.juliaRe; start.juliaIm = m_opts.juliaIm; }
+    }
+    if (!loadLocation(start)) throw std::runtime_error("could not parse the start location");
     m_useBla = !m_opts.noBla;
     if (m_opts.autoZoom > 0.0) { m_autoZoom = true; m_autoZoomRate = float(m_opts.autoZoom); }
-    m_params.power = std::clamp(m_opts.power, 2, 8);
-    if (m_opts.julia) {
-        m_params.julia = true;
-        m_params.juliaC.setPrecision(m_view.center.precision());
-        if (!m_params.juliaC.re.set(m_opts.juliaRe) || !m_params.juliaC.im.set(m_opts.juliaIm))
-            throw std::runtime_error("could not parse --julia");
+}
+
+bool App::loadLocation(const Location& loc)
+{
+    View view;
+    view.pixelSize = exp2fe(std::log2(3.0 / std::max(m_fbH, 1)) - loc.depth * kLog2_10);
+    const mpfr_prec_t prec = std::max<mpfr_prec_t>(64, mpfr_prec_t(-view.pixelSize.log2abs()) + 96);
+    view.center = BigComplex(0.0, 0.0, prec);
+    if (!view.center.re.set(loc.re) || !view.center.im.set(loc.im)) return false;
+    BigComplex juliaC(0.0, 0.0, prec);
+    if (loc.julia && (!juliaC.re.set(loc.juliaRe) || !juliaC.im.set(loc.juliaIm))) return false;
+
+    m_view = std::move(view);
+    m_params.julia = loc.julia;
+    if (loc.julia) m_params.juliaC = std::move(juliaC);
+    m_params.power = std::clamp(loc.power, 2, 8);
+    m_autoIter = loc.maxIter <= 0;
+    m_params.maxIter = m_autoIter ? 1000 : loc.maxIter;
+    m_otherPlaneViewValid = false;
+    m_autoZoom = false;
+    markParamsChanged();
+    return true;
+}
+
+Location App::currentLocation() const
+{
+    Location loc;
+    loc.re = m_view.center.re.toString();
+    loc.im = m_view.center.im.toString();
+    loc.depth = zoomDepth();
+    loc.julia = m_params.julia;
+    if (loc.julia) {
+        loc.juliaRe = m_params.juliaC.re.toString();
+        loc.juliaIm = m_params.juliaC.im.toString();
     }
+    loc.power = m_params.power;
+    loc.maxIter = m_autoIter ? 0 : m_params.maxIter;
+    return loc;
 }
 
 App::~App()
@@ -154,6 +194,10 @@ void App::handleInput()
         if (m_view.center.precision() < requiredPrecision()) m_view.center.setPrecision(requiredPrecision() + 64);
         markViewChanged();
     }
+    if (m_cycleSpeed != 0.0f) {
+        double dt = std::min(glfwGetTime() - m_lastFrameTime, 0.1);
+        m_color.offset = float(std::fmod(m_color.offset + m_cycleSpeed * dt + 1.0, 1.0));
+    }
     m_lastFrameTime = glfwGetTime();
 
     // Drag to pan.
@@ -167,6 +211,14 @@ void App::handleInput()
     }
     m_lastX = cx;
     m_lastY = cy;
+
+    // R: reset view, H: hide UI.
+    bool rDown = glfwGetKey(m_window, GLFW_KEY_R) == GLFW_PRESS && !io.WantCaptureKeyboard;
+    if (rDown && !m_resetKeyWasDown) resetView();
+    m_resetKeyWasDown = rDown;
+    bool hDown = glfwGetKey(m_window, GLFW_KEY_H) == GLFW_PRESS && !io.WantCaptureKeyboard;
+    if (hDown && !m_hideKeyWasDown) m_showUi = !m_showUi;
+    m_hideKeyWasDown = hDown;
 
     // J: toggle Mandelbrot <-> Julia. Entering Julia takes c from the point under the cursor.
     bool jDown = glfwGetKey(m_window, GLFW_KEY_J) == GLFW_PRESS && !io.WantCaptureKeyboard;
@@ -406,12 +458,33 @@ void App::updateReference()
     });
 }
 
+namespace {
+
+struct PalettePreset {
+    const char* name;
+    float a[3], b[3], c[3], d[3];
+};
+// Cosine palettes: col(t) = a + b cos(2 pi (c t + d)).
+constexpr PalettePreset kPalettes[] = {
+    {"Ocean & gold", {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.10f, 0.20f}},
+    {"Rainbow", {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.33f, 0.67f}},
+    {"Fire", {0.5f, 0.3f, 0.1f}, {0.5f, 0.4f, 0.2f}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.10f, 0.20f}},
+    {"Ice", {0.6f, 0.75f, 0.9f}, {0.4f, 0.3f, 0.2f}, {1.0f, 1.0f, 1.0f}, {0.5f, 0.5f, 0.5f}},
+    {"Electric", {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {2.0f, 1.0f, 0.0f}, {0.5f, 0.20f, 0.25f}},
+    {"Greyscale", {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f}},
+};
+
+} // namespace
+
 void App::drawUi()
 {
     ImGui::SetNextWindowPos({10, 10}, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize({380, 0}, ImGuiCond_FirstUseEver);
     ImGui::Begin("Fractal Zoom");
-    ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
-    ImGui::Text("Zoom: 10^%.2f   precision: %ld bits", zoomDepth(), long(m_view.center.precision()));
+
+    // --- Status -------------------------------------------------------------------------------
+    ImGui::Text("%.0f FPS   zoom 10^%.2f   %ld bits", ImGui::GetIO().Framerate, zoomDepth(),
+                long(m_view.center.precision()));
     if (m_ref)
         ImGui::Text("Reference: %zu iterations%s", m_ref->z.size(), m_ref->escaped ? " (escaped)" : "");
     if (m_refPending) ImGui::Text("Computing reference... %d", m_refProgress.load());
@@ -420,61 +493,127 @@ void App::drawUi()
     else
         ImGui::Text("Last image: %.0f ms at %.0f%% resolution", m_renderer.lastJobMs(), 100.0 * m_frontImg.scale);
 
-    int maxIter = m_params.maxIter;
-    if (ImGui::SliderInt("Max iterations", &maxIter, 10, 10000000, "%d", ImGuiSliderFlags_Logarithmic)) {
-        m_params.maxIter = maxIter;
-        m_autoIter = false; // the user takes over
-        m_dirty = true;     // refUsable() decides whether the reference must be extended
-    }
-    ImGui::Checkbox("Auto max iterations", &m_autoIter);
-    ImGui::SeparatorText("Formula  z -> z^p + c");
-    int plane = m_params.julia ? 1 : 0;
-    if (ImGui::Combo("Plane", &plane, "Mandelbrot (pixel = c)\0Julia (pixel = z0)\0")) setJulia(plane == 1, false);
-    if (ImGui::SliderInt("Power p", &m_params.power, 2, 8)) markParamsChanged();
-    if (m_params.julia) {
-        double c[2] = {m_params.juliaC.re.toDouble(), m_params.juliaC.im.toDouble()};
-        if (ImGui::DragScalarN("c", ImGuiDataType_Double, c, 2, 0.0005f, nullptr, nullptr, "%.6f")) {
-            m_params.juliaC = BigComplex(c[0], c[1], 64);
-            markParamsChanged();
+    // --- Location -----------------------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Location", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const auto& locs = builtinLocations();
+        if (ImGui::BeginCombo("Bookmarks", "Go to...")) {
+            for (const Location& l : locs)
+                if (ImGui::Selectable(l.name.c_str())) loadLocation(l);
+            ImGui::EndCombo();
         }
-    } else {
-        double z0[2] = {m_params.seedRe, m_params.seedIm};
-        if (ImGui::DragScalarN("Seed z0", ImGuiDataType_Double, z0, 2, 0.002f, nullptr, nullptr, "%.4f")) {
-            m_params.seedRe = z0[0];
-            m_params.seedIm = z0[1];
-            markParamsChanged();
-        }
-    }
-    float bailout = float(m_params.bailout);
-    if (ImGui::SliderFloat("Bailout", &bailout, 2.0f, 1e4f, "%.0f", ImGuiSliderFlags_Logarithmic)) {
-        m_params.bailout = bailout;
-        markParamsChanged();
-    }
-    ImGui::TextDisabled("J: toggle Julia (c = point under cursor)");
-
-    ImGui::Checkbox("Auto zoom (Space)", &m_autoZoom);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##rate", &m_autoZoomRate, -4.0f, 8.0f, "%.1f x2/s");
-
-    ImGui::SeparatorText("Performance");
-    if (ImGui::Checkbox("Bilinear approximation (BLA)", &m_useBla)) m_dirty = true;
-    if (ImGui::SliderFloat("BLA log2(epsilon)", &m_blaLog2Eps, -40.0f, -10.0f, "%.0f")) m_blaSerial = 0; // rebuild
-    ImGui::TextDisabled(blaUsable() ? "BLA table: active" : (m_blaPending ? "BLA table: building" : "BLA table: off"));
-    ImGui::Checkbox("Adaptive preview resolution", &m_adaptiveScale);
-    ImGui::SliderFloat("Preview resolution", &m_interactiveScale, 0.1f, 1.0f, "%.2f");
-    ImGui::SliderFloat("GPU budget / frame (ms)", &m_budgetMs, 4.0f, 50.0f, "%.0f");
-
-    ImGui::SeparatorText("Colour");
-    ImGui::SliderFloat("Density", &m_color.density, 0.01f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-    ImGui::SliderFloat("Offset", &m_color.offset, 0.0f, 1.0f);
-    ImGui::Combo("Mapping", &m_color.mapping, "Linear\0Sqrt\0Log\0");
-    ImGui::Checkbox("Relative to image minimum", &m_color.autoRange);
-    if (m_renderer.frontMinIter() >= 0.0f) {
+        if (ImGui::Button("Copy location")) ImGui::SetClipboardText(currentLocation().toString().c_str());
         ImGui::SameLine();
-        ImGui::TextDisabled("(min %.0f)", m_renderer.frontMinIter());
+        if (ImGui::Button("Paste location")) {
+            const char* clip = ImGui::GetClipboardText();
+            auto loc = clip ? Location::parse(clip) : std::nullopt;
+            m_status = loc && loadLocation(*loc) ? "Location loaded" : "Clipboard has no valid location";
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset (R)")) resetView();
+        if (!m_status.empty()) ImGui::TextDisabled("%s", m_status.c_str());
+        ImGui::Checkbox("Auto zoom (Space)", &m_autoZoom);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderFloat("##rate", &m_autoZoomRate, -4.0f, 8.0f, "%.1f x2/s");
+    }
+
+    // --- Formula ------------------------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Formula  z -> z^p + c", ImGuiTreeNodeFlags_DefaultOpen)) {
+        int plane = m_params.julia ? 1 : 0;
+        if (ImGui::Combo("Plane", &plane, "Mandelbrot (pixel = c)\0Julia (pixel = z0)\0")) setJulia(plane == 1, false);
+        if (ImGui::SliderInt("Power p", &m_params.power, 2, 8)) markParamsChanged();
+        if (m_params.julia) {
+            double c[2] = {m_params.juliaC.re.toDouble(), m_params.juliaC.im.toDouble()};
+            if (ImGui::DragScalarN("c", ImGuiDataType_Double, c, 2, 0.0005f, nullptr, nullptr, "%.6f")) {
+                m_params.juliaC = BigComplex(c[0], c[1], 64);
+                markParamsChanged();
+            }
+        } else {
+            double z0[2] = {m_params.seedRe, m_params.seedIm};
+            if (ImGui::DragScalarN("Seed z0", ImGuiDataType_Double, z0, 2, 0.002f, nullptr, nullptr, "%.4f")) {
+                m_params.seedRe = z0[0];
+                m_params.seedIm = z0[1];
+                markParamsChanged();
+            }
+        }
+        int maxIter = m_params.maxIter;
+        if (ImGui::SliderInt("Max iterations", &maxIter, 10, 10000000, "%d", ImGuiSliderFlags_Logarithmic)) {
+            m_params.maxIter = maxIter;
+            m_autoIter = false; // the user takes over
+            m_dirty = true;     // refUsable() decides whether the reference must be extended
+        }
+        ImGui::Checkbox("Auto max iterations", &m_autoIter);
+        float bailout = float(m_params.bailout);
+        if (ImGui::SliderFloat("Bailout", &bailout, 2.0f, 1e4f, "%.0f", ImGuiSliderFlags_Logarithmic)) {
+            m_params.bailout = bailout;
+            markParamsChanged();
+        }
+    }
+
+    // --- Colour -------------------------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Colour", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::BeginCombo("Palette", "Presets...")) {
+            for (const PalettePreset& p : kPalettes) {
+                if (ImGui::Selectable(p.name)) {
+                    std::copy(p.a, p.a + 3, m_color.a);
+                    std::copy(p.b, p.b + 3, m_color.b);
+                    std::copy(p.c, p.c + 3, m_color.c);
+                    std::copy(p.d, p.d + 3, m_color.d);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SliderFloat("Density", &m_color.density, 0.01f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Offset", &m_color.offset, 0.0f, 1.0f);
+        ImGui::SliderFloat("Cycle speed", &m_cycleSpeed, -1.0f, 1.0f, "%.2f");
+        ImGui::Combo("Mapping", &m_color.mapping, "Linear\0Sqrt\0Log\0");
+        ImGui::Checkbox("Relative to image minimum", &m_color.autoRange);
+        if (m_renderer.frontMinIter() >= 0.0f) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(min %.0f)", m_renderer.frontMinIter());
+        }
+        if (ImGui::TreeNode("Palette vectors  a + b cos(2pi(c t + d))")) {
+            ImGui::ColorEdit3("a (bias)", m_color.a);
+            ImGui::ColorEdit3("b (amplitude)", m_color.b);
+            ImGui::DragFloat3("c (frequency)", m_color.c, 0.01f, 0.0f, 4.0f);
+            ImGui::DragFloat3("d (phase)", m_color.d, 0.005f, 0.0f, 1.0f);
+            ImGui::ColorEdit3("Interior", m_color.interior);
+            ImGui::TreePop();
+        }
+    }
+
+    // --- Performance --------------------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Performance")) {
+        if (ImGui::Checkbox("Bilinear approximation (BLA)", &m_useBla)) m_dirty = true;
+        if (ImGui::SliderFloat("BLA log2(epsilon)", &m_blaLog2Eps, -40.0f, -10.0f, "%.0f")) m_blaSerial = 0;
+        ImGui::TextDisabled(blaUsable() ? "BLA table: active" : (m_blaPending ? "BLA table: building" : "BLA table: off"));
+        ImGui::Checkbox("Adaptive preview resolution", &m_adaptiveScale);
+        ImGui::SliderFloat("Preview resolution", &m_interactiveScale, 0.1f, 1.0f, "%.2f");
+        ImGui::SliderFloat("GPU budget / frame (ms)", &m_budgetMs, 4.0f, 50.0f, "%.0f");
+    }
+
+    // --- Help ---------------------------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Controls")) {
+        ImGui::BulletText("Scroll: zoom about the cursor");
+        ImGui::BulletText("Left drag: pan");
+        ImGui::BulletText("Space: auto zoom towards the centre");
+        ImGui::BulletText("J: toggle Julia set (c = point under cursor)");
+        ImGui::BulletText("R: reset view   F12: screenshot   H: hide UI");
     }
     ImGui::End();
+}
+
+void App::resetView()
+{
+    Location l;
+    if (m_params.julia) {
+        l.re = "0";
+        l.julia = true;
+        l.juliaRe = m_params.juliaC.re.toString();
+        l.juliaIm = m_params.juliaC.im.toString();
+    }
+    l.power = m_params.power;
+    loadLocation(l);
 }
 
 void App::run()
@@ -512,7 +651,7 @@ void App::run()
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
         handleInput();
-        drawUi();
+        if (m_showUi) drawUi();
         updateReference();
         updateBla();
 

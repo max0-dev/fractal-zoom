@@ -1,6 +1,7 @@
 #pragma once
 #include "BigFloat.hpp"
 #include "BlaTable.hpp"
+#include "Location.hpp"
 #include "ReferenceOrbit.hpp"
 #include "Renderer.hpp"
 #include "Worker.hpp"
@@ -21,6 +22,7 @@ struct AppOptions {
     int power = 2;
     bool julia = false;
     std::string juliaRe, juliaIm;
+    std::string location;  // full "key=value" location text (overrides the flags above)
     double autoZoom = 0.0; // > 0: start auto-zooming at this many doublings per second
     int frames = 0;        // > 0: quit after this many frames and print timing statistics
     bool noBla = false;
@@ -63,6 +65,9 @@ private:
     LayerMap layerMap(const ImageView& img) const;
     BigComplex pointUnderCursor() const;
     void setJulia(bool julia, bool cFromCursor);
+    bool loadLocation(const Location& loc);
+    Location currentLocation() const;
+    void resetView();
 
     AppOptions m_opts;
     GLFWwindow* m_window = nullptr;
@@ -71,6 +76,10 @@ private:
     View m_otherPlaneView;   // camera of the plane (Mandelbrot/Julia) we're not looking at
     bool m_otherPlaneViewValid = false;
     bool m_juliaKeyWasDown = false;
+    bool m_resetKeyWasDown = false, m_hideKeyWasDown = false;
+    bool m_showUi = true;
+    float m_cycleSpeed = 0.0f;   // palette offset change per second
+    std::string m_status;
     FractalParams m_params;
     uint64_t m_paramsVersion = 1;
     ColorParams m_color;
