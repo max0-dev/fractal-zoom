@@ -7,7 +7,8 @@
 
 static void usage()
 {
-    std::puts("usage: fractal_zoom [--size W H] [--screenshot out.png]");
+    std::puts("usage: fractal_zoom [--size W H] [--center RE IM] [--depth D] [--iter N] [--screenshot out.png]\n"
+              "  --depth D   zoom factor 10^D (image height = 3 * 10^-D)");
 }
 
 int main(int argc, char** argv)
@@ -17,6 +18,9 @@ int main(int argc, char** argv)
         auto is = [&](const char* flag, int nargs) { return std::strcmp(argv[i], flag) == 0 && i + nargs < argc; };
         if (is("--size", 2)) { opts.width = std::atoi(argv[++i]); opts.height = std::atoi(argv[++i]); }
         else if (is("--screenshot", 1)) opts.screenshotPath = argv[++i];
+        else if (is("--center", 2)) { opts.centerRe = argv[++i]; opts.centerIm = argv[++i]; }
+        else if (is("--depth", 1)) opts.depth = std::atof(argv[++i]);
+        else if (is("--iter", 1)) opts.maxIter = std::atoi(argv[++i]);
         else { usage(); return std::strcmp(argv[i], "--help") == 0 ? 0 : 1; }
     }
     try {

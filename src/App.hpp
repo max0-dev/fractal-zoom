@@ -1,6 +1,12 @@
 #pragma once
+#include "BigFloat.hpp"
+#include "ReferenceOrbit.hpp"
 #include "Renderer.hpp"
+#include "Worker.hpp"
 
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 
 struct GLFWwindow;
@@ -8,6 +14,15 @@ struct GLFWwindow;
 struct AppOptions {
     int width = 1280, height = 800;
     std::string screenshotPath; // non-empty: render until the image is complete, save it, exit
+    std::string centerRe = "-0.5", centerIm = "0";
+    double depth = 0.0;         // zoom as a power of ten (image height = 3 * 10^-depth)
+    int maxIter = 1000;
+};
+
+// The camera: an arbitrary-precision centre plus a pixel size with unbounded exponent.
+struct View {
+    BigComplex center{-0.5, 0.0, 64};
+    FloatExp pixelSize = 3.0 / 800.0;
 };
 
 class App {
@@ -19,19 +34,40 @@ public:
 private:
     void handleInput();
     void drawUi();
+    void updateReference();
+    bool imageComplete() const;
     // Cursor position in framebuffer pixels relative to the screen centre, y pointing up.
     void cursorOffset(double& dx, double& dy) const;
-    bool imageComplete() const { return !m_dirty; }
+    // Bits of precision needed for the current zoom level.
+    mpfr_prec_t requiredPrecision() const;
+    double zoomDepth() const; // log10 of the zoom factor
+    void markParamsChanged() { ++m_paramsVersion; m_dirty = true; }
 
     AppOptions m_opts;
     GLFWwindow* m_window = nullptr;
-    bool m_screenshotKeyWasDown = false;
     Renderer m_renderer;
-    ViewParams m_view;
+    View m_view;
+    FractalParams m_params;
+    uint64_t m_paramsVersion = 1;
     ColorParams m_color;
-    bool m_dirty = true;        // view/fractal params changed => recompute
+    bool m_dirty = true; // view/fractal params changed => recompute
     bool m_dragging = false;
+    bool m_screenshotKeyWasDown = false;
     double m_lastX = 0, m_lastY = 0;
     double m_scrollAccum = 0;
     int m_fbW = 0, m_fbH = 0;
+
+    // Reference orbit management. The worker writes m_finishedRef, the main thread picks it up.
+    std::mutex m_refMutex;
+    std::unique_ptr<ReferenceOrbit> m_finishedRef;
+    std::unique_ptr<ReferenceOrbit> m_ref; // the orbit currently on the GPU
+    std::atomic<int> m_refProgress{0};
+    bool m_refPending = false;
+    uint64_t m_pendingVersion = 0;
+    mpfr_prec_t m_pendingPrecision = 0;
+    bool refUsable() const;
+
+    // Declared last on purpose: members are destroyed in reverse order, so the worker thread is
+    // joined *before* the mutex and result slot it writes to are destroyed.
+    Worker m_worker;
 };

@@ -1,6 +1,9 @@
 #pragma once
 #include <glad/glad.h>
 
+#include <complex>
+#include <vector>
+
 // Parameters for the colouring pass (cheap; changing them never triggers a recompute).
 struct ColorParams {
     float a[3] = {0.5f, 0.5f, 0.5f};
@@ -13,10 +16,12 @@ struct ColorParams {
     float interior[3] = {0.0f, 0.0f, 0.0f};
 };
 
-struct ViewParams {
-    double centerX = -0.5, centerY = 0.0;
-    double pixelSize = 3.0 / 800.0;
-    int maxIter = 500;
+// Everything the iteration shader needs for one image. All values are relative to the
+// reference orbit, so they fit in floats regardless of zoom depth.
+struct ComputeParams {
+    float refOffsetX = 0, refOffsetY = 0; // (view centre - reference point) / pixel size
+    float pixelSize = 0;
+    int maxIter = 1000;
     float bailout = 256.0f;
 };
 
@@ -25,12 +30,15 @@ public:
     void init();
     void shutdown();
     void resize(int width, int height);
-    void compute(const ViewParams& view);
+    void uploadOrbit(const std::vector<std::complex<double>>& orbit);
+    void compute(const ComputeParams& params);
     void display(const ColorParams& color);
 
 private:
     int m_width = 0, m_height = 0;
     GLuint m_iterProg = 0, m_displayProg = 0;
     GLuint m_iterTex = 0;
+    GLuint m_orbitBuf = 0;
+    int m_refLen = 0;
     GLuint m_vao = 0;
 };

@@ -1,14 +1,24 @@
 #version 460
-// Step 2: the textbook escape-time algorithm, one GPU thread per pixel, in 32-bit floats.
-// Writes a *smooth iteration count* per pixel (or -1 for "never escaped") into an R32F image.
-// Colouring happens in a separate pass, so palette tweaks never force a recompute.
+// Step 4: perturbation theory with rebasing.
+//
+// The CPU computed one reference orbit Z_n in arbitrary precision. Each pixel only tracks its
+// difference delta_n = z_n - Z_n, which obeys (for z -> z^2 + c):
+//
+//     delta_{n+1} = 2 Z_n delta_n + delta_n^2 + dc,      dc = c_pixel - c_ref
+//
+// delta and dc are tiny but a float stores tiny numbers with full relative precision, so this
+// works at depths where c itself could never be represented in a float.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(r32f, binding = 0) uniform writeonly image2D uIter;
+layout(std430, binding = 0) readonly buffer RefOrbit { vec2 Z[]; };
 
-uniform vec2  uCenter;     // complex coordinate of the image centre
+uniform int   uRefLen;     // number of valid Z entries
+uniform vec2  uRefOffset;  // (view centre - reference point) in pixels
 uniform float uPixelSize;  // complex units per pixel
 uniform int   uMaxIter;
-uniform float uBailout;    // escape radius R (large R => smoother colouring)
+uniform float uBailout;
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 
 void main()
 {
@@ -16,21 +26,30 @@ void main()
     ivec2 size = imageSize(uIter);
     if (any(greaterThanEqual(pix, size))) return;
 
-    vec2 c = uCenter + (vec2(pix) + 0.5 - 0.5 * vec2(size)) * uPixelSize;
-    vec2 z = vec2(0.0);
+    vec2 dc = (vec2(pix) + 0.5 - 0.5 * vec2(size) + uRefOffset) * uPixelSize;
+    vec2 dz = vec2(0.0); // z_0 = Z_0 = 0 for every pixel => delta_0 = 0
+    int m = 0;           // index into the reference orbit
+    int n = 0;           // the pixel's own iteration count
     float zz = 0.0;
     float R2 = uBailout * uBailout;
-    int n = 0;
-    for (; n < uMaxIter; ++n) {
-        z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c; // z = z^2 + c
+
+    while (n < uMaxIter) {
+        dz = 2.0 * cmul(Z[m], dz) + cmul(dz, dz) + dc;
+        ++m;
+        ++n;
+        vec2 z = Z[m] + dz; // the pixel's actual (low precision) value, good enough for tests
         zz = dot(z, z);
         if (zz > R2) break;
+        // Rebasing: if the pixel is closer to the *start* of the reference orbit than to Z_m
+        // (or the reference ran out because it escaped), restart the reference at m = 0.
+        // This keeps |delta| small and eliminates perturbation "glitches".
+        if (zz < dot(dz, dz) || m == uRefLen - 1) {
+            dz = z - Z[0];
+            m = 0;
+        }
     }
 
     float v = -1.0;
-    if (n < uMaxIter) {
-        // Continuous ("smooth") iteration count: n + 1 - log2(log|z| / log R)
-        v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout));
-    }
+    if (n < uMaxIter) v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout));
     imageStore(uIter, pix, vec4(v));
 }

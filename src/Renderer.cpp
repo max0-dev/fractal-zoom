@@ -9,6 +9,7 @@ void Renderer::init()
     m_displayProg = gl::makeProgram({{GL_VERTEX_SHADER, kShader_fullscreen_vert},
                                      {GL_FRAGMENT_SHADER, kShader_colorize_frag}});
     glCreateVertexArrays(1, &m_vao); // core profile requires a bound VAO even with no attributes
+    glCreateBuffers(1, &m_orbitBuf);
 }
 
 void Renderer::shutdown()
@@ -17,6 +18,20 @@ void Renderer::shutdown()
     glDeleteProgram(m_displayProg);
     glDeleteTextures(1, &m_iterTex);
     glDeleteVertexArrays(1, &m_vao);
+    glDeleteBuffers(1, &m_orbitBuf);
+}
+
+void Renderer::uploadOrbit(const std::vector<std::complex<double>>& orbit)
+{
+    // The GPU iterates in float, so the orbit is stored as float pairs (std430 vec2 array).
+    std::vector<float> data;
+    data.reserve(orbit.size() * 2);
+    for (auto z : orbit) {
+        data.push_back(float(z.real()));
+        data.push_back(float(z.imag()));
+    }
+    glNamedBufferData(m_orbitBuf, GLsizeiptr(data.size() * sizeof(float)), data.data(), GL_STATIC_DRAW);
+    m_refLen = int(orbit.size());
 }
 
 void Renderer::resize(int width, int height)
@@ -32,13 +47,17 @@ void Renderer::resize(int width, int height)
     glTextureParameteri(m_iterTex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 }
 
-void Renderer::compute(const ViewParams& v)
+void Renderer::compute(const ComputeParams& p)
 {
-    glUseProgram(m_iterProg);
-    glProgramUniform2f(m_iterProg, glGetUniformLocation(m_iterProg, "uCenter"), float(v.centerX), float(v.centerY));
-    glProgramUniform1f(m_iterProg, glGetUniformLocation(m_iterProg, "uPixelSize"), float(v.pixelSize));
-    glProgramUniform1i(m_iterProg, glGetUniformLocation(m_iterProg, "uMaxIter"), v.maxIter);
-    glProgramUniform1f(m_iterProg, glGetUniformLocation(m_iterProg, "uBailout"), v.bailout);
+    if (m_refLen == 0) return;
+    GLuint g = m_iterProg;
+    glUseProgram(g);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uRefLen"), m_refLen);
+    glProgramUniform2f(g, glGetUniformLocation(g, "uRefOffset"), p.refOffsetX, p.refOffsetY);
+    glProgramUniform1f(g, glGetUniformLocation(g, "uPixelSize"), p.pixelSize);
+    glProgramUniform1i(g, glGetUniformLocation(g, "uMaxIter"), p.maxIter);
+    glProgramUniform1f(g, glGetUniformLocation(g, "uBailout"), p.bailout);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_orbitBuf);
     glBindImageTexture(0, m_iterTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
     glDispatchCompute((m_width + 7) / 8, (m_height + 7) / 8, 1);
     // Make the image writes visible to the texture fetches in the display pass.
