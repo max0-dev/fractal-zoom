@@ -448,6 +448,11 @@ void App::drawUi()
     ImGui::SliderFloat("Density", &m_color.density, 0.01f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("Offset", &m_color.offset, 0.0f, 1.0f);
     ImGui::Combo("Mapping", &m_color.mapping, "Linear\0Sqrt\0Log\0");
+    ImGui::Checkbox("Relative to image minimum", &m_color.autoRange);
+    if (m_renderer.frontMinIter() >= 0.0f) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(min %.0f)", m_renderer.frontMinIter());
+    }
     ImGui::End();
 }
 

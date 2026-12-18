@@ -19,6 +19,7 @@ struct ColorParams {
     float offset = 0.0f;
     int mapping = 1; // 0 linear, 1 sqrt, 2 log
     float interior[3] = {0.0f, 0.0f, 0.0f};
+    bool autoRange = true; // colour relative to the image's smallest iteration count
 };
 
 // Everything the iteration shader needs for one image. All values are relative to the
@@ -57,11 +58,14 @@ public:
     double lastJobMs() const { return m_lastJobMs; } // GPU time of the last completed job
 
     bool frontValid() const { return m_front.tex != 0; }
+    // Smallest escape iteration count in the front image (-1 if nothing escaped).
+    float frontMinIter() const { return m_frontMinIter; }
     void display(const ColorParams& color, const LayerMap& front, const LayerMap& work);
 
 private:
     struct Layer {
         GLuint tex = 0;
+        GLuint stats = 0; // 4-byte SSBO: min iteration (float bits) written by the shader
         int w = 0, h = 0;
     };
     struct Tile {
@@ -85,4 +89,5 @@ private:
     int m_tileSize = 64;
     double m_msPerTile = 1.0; // running estimate, used to size dispatch batches
     double m_jobMs = 0.0, m_lastJobMs = 0.0;
+    float m_frontMinIter = -1.0f;
 };

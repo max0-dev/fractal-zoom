@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace {
 constexpr float kNotComputed = -2.0f; // sentinel written into the work image before a job
@@ -26,8 +27,10 @@ void Renderer::shutdown()
     for (auto& [key, prog] : m_iterProgs) glDeleteProgram(prog);
     m_iterProgs.clear();
     glDeleteProgram(m_displayProg);
-    glDeleteTextures(1, &m_front.tex);
-    glDeleteTextures(1, &m_work.tex);
+    for (Layer* l : {&m_front, &m_work}) {
+        glDeleteTextures(1, &l->tex);
+        glDeleteBuffers(1, &l->stats);
+    }
     glDeleteVertexArrays(1, &m_vao);
     glDeleteBuffers(1, &m_orbitBuf);
     glDeleteBuffers(1, &m_blaBuf);
@@ -78,6 +81,10 @@ GLuint Renderer::iterProgram(int power, bool bla)
 
 void Renderer::ensureLayer(Layer& l, int w, int h)
 {
+    if (!l.stats) {
+        glCreateBuffers(1, &l.stats);
+        glNamedBufferStorage(l.stats, sizeof(uint32_t), nullptr, GL_DYNAMIC_STORAGE_BIT);
+    }
     if (l.tex && l.w == w && l.h == h) return;
     glDeleteTextures(1, &l.tex);
     // One 32-bit float per texel: the smooth iteration count (immutable storage => fixed size).
@@ -93,6 +100,8 @@ void Renderer::beginJob(int width, int height, const ComputeParams& params)
 {
     ensureLayer(m_work, width, height);
     glClearTexImage(m_work.tex, 0, GL_RED, GL_FLOAT, &kNotComputed);
+    const uint32_t noMin = 0xFFFFFFFFu;
+    glClearNamedBufferData(m_work.stats, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &noMin);
     m_job = params;
 
     // Smaller tiles when pixels are expensive, so a single dispatch never runs long enough to
@@ -136,6 +145,7 @@ bool Renderer::runJob(double budgetMs)
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_orbitBuf);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_blaBuf);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_blaRadiusBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_work.stats);
     glBindImageTexture(0, m_work.tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
 
     // Dispatch in batches sized from the measured cost per tile, then glFinish() to measure.
@@ -164,12 +174,18 @@ bool Renderer::runJob(double budgetMs)
     } while (jobActive() && elapsed < budgetMs);
     m_jobMs += elapsed;
 
-    // Make the image writes visible to the texture fetches in the display pass.
-    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+    // Make the image and statistics writes visible to the display pass (and the readback).
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
 
     if (jobActive()) return false;
     std::swap(m_front, m_work); // finished: the work image becomes the displayed one
     m_lastJobMs = m_jobMs;
+    // 4-byte readback; the GPU is already idle (glFinish above), so this doesn't stall.
+    uint32_t bits = 0;
+    glGetNamedBufferSubData(m_front.stats, 0, sizeof(bits), &bits);
+    float minIter;
+    std::memcpy(&minIter, &bits, sizeof(minIter));
+    m_frontMinIter = bits == 0xFFFFFFFFu ? -1.0f : minIter;
     return true;
 }
 
@@ -185,6 +201,9 @@ void Renderer::display(const ColorParams& c, const LayerMap& front, const LayerM
     glProgramUniform1f(p, glGetUniformLocation(p, "uOffset"), c.offset);
     glProgramUniform1i(p, glGetUniformLocation(p, "uMapping"), c.mapping);
     glProgramUniform3fv(p, glGetUniformLocation(p, "uInterior"), 1, c.interior);
+    glProgramUniform1i(p, glGetUniformLocation(p, "uAutoRange"), c.autoRange ? 1 : 0);
+    if (m_front.stats) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_front.stats);
+    if (m_work.stats) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_work.stats);
     glProgramUniform3f(p, glGetUniformLocation(p, "uFrontMap"), front.a, front.bx, front.by);
     glProgramUniform3f(p, glGetUniformLocation(p, "uWorkMap"), work.a, work.bx, work.by);
     glProgramUniform1i(p, glGetUniformLocation(p, "uFrontValid"), m_front.tex ? 1 : 0);

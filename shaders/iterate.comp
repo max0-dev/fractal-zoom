@@ -46,6 +46,11 @@ struct Bla {
 };
 layout(std430, binding = 1) readonly buffer BlaCoefs { Bla bla[]; };
 layout(std430, binding = 2) readonly buffer BlaRadii { float blaLogR[]; }; // log2 of the radius
+// Per-image statistics for automatic colouring: the smallest escape iteration count.
+// Non-negative floats compare like their bit patterns, so atomicMin on uints works.
+layout(std430, binding = 3) buffer Stats { uint minIterBits; };
+shared uint sMinIter;
+
 uniform int  uBlaLevels;        // levels 1 .. uBlaLevels-1 are present
 uniform int  uBlaOffset[32];    // first entry of level k
 uniform int  uBlaCount[32];     // number of entries in level k
@@ -85,12 +90,9 @@ vec2 perturb(vec2 Zm, vec2 w, float S)
 #endif
 }
 
-void main()
+// Iterates one pixel. Returns the smooth iteration count, or -1 if it never escaped.
+float iteratePixel(ivec2 pix, ivec2 size)
 {
-    ivec2 pix = uTileOrigin + ivec2(gl_GlobalInvocationID.xy);
-    ivec2 size = imageSize(uIter);
-    if (any(greaterThanEqual(pix, size))) return;
-
     // Pixel offset from the reference point: dM * 2^dE  (dM is at most a few thousand).
     vec2 dM = (vec2(pix) + 0.5 - 0.5 * vec2(size) + uRefOffset) * uPixelSizeM;
     int dE = uPixelSizeE;
@@ -198,7 +200,26 @@ void main()
         }
     }
 
-    float v = -1.0;
-    if (n < uMaxIter) v = float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout)) / log2(float(POWER));
-    imageStore(uIter, pix, vec4(v));
+    if (n >= uMaxIter) return -1.0;
+    // Continuous ("smooth") iteration count: n + 1 - log_p(log|z| / log R)
+    return float(n) + 1.0 - log2(0.5 * log2(zz) / log2(uBailout)) / log2(float(POWER));
+}
+
+void main()
+{
+    ivec2 pix = uTileOrigin + ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uIter);
+    if (gl_LocalInvocationIndex == 0) sMinIter = 0xFFFFFFFFu;
+    barrier();
+
+    // No early return: every invocation of the group must reach the second barrier().
+    if (all(lessThan(pix, size))) {
+        float v = iteratePixel(pix, size);
+        imageStore(uIter, pix, vec4(v));
+        if (v >= 0.0) atomicMin(sMinIter, floatBitsToUint(v)); // cheap: shared memory
+    }
+
+    // One global atomic per work group instead of one per pixel.
+    barrier();
+    if (gl_LocalInvocationIndex == 0 && sMinIter != 0xFFFFFFFFu) atomicMin(minIterBits, sMinIter);
 }
